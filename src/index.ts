@@ -21,7 +21,9 @@ import { Readable } from 'node:stream'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveHostInfo, type HostInfo } from './host-compat/detect'
 import { UNKNOWN_HOST_INFO } from './host-compat/channel'
-import { rotationDue, pickNextRotationIndex } from './shared/rotation'
+import { rotationDue, pickNextRotationIndex, itemOptions, applyBatchPatch, type BgMode, type BatchPatch } from './shared/rotation'
+import { normalizePolicy, resolveVariant, themeSides, type PairPolicy, type ThemeEnvironment, type ThemeSide } from './shared/themes'
+import { ImportError, stageImport } from './theme-import'
 
 export const name = 'dsh-any-background'
 export const inject = ['connection', 'webServer']
@@ -38,6 +40,7 @@ const WALLPAPER_ROUTE = '/dsh-any-background/wallpaper'
 const WALLPAPER_UPLOAD_ROUTE = '/dsh-any-background/wallpaper/upload'
 const FONT_ROUTE = '/dsh-any-background/font'
 const FONT_UPLOAD_ROUTE = '/dsh-any-background/font/upload'
+const THEME_UPLOAD_ROUTE = '/dsh-any-background/theme/upload'
 /** Serves one rotation-pool image by name (the export path fetches these). */
 const ROTATION_FILE_ROUTE = '/dsh-any-background/rotation/file'
 const UPLOAD_TMP = 'wallpaper.upload.tmp'
@@ -126,12 +129,11 @@ interface StrokeConfig {
 }
 type PartStrokes = Record<keyof PartBlurs, StrokeConfig>
 type BackgroundType = 'image' | 'video' | 'mesh' | 'shader' | 'pattern'
-type BgMode = 'fit' | 'fill' | 'stretch' | 'tile' | 'center'
 type SchemeOverride = 'auto' | 'light' | 'dark'
 type GeneratedBgParams =
   | { type: 'mesh'; seed: number; scale: number; intensity: number }
-  | { type: 'shader'; preset: 'aurora' | 'nebula' | 'noise'; speed: number; scale: number; seed: number }
-  | { type: 'pattern'; preset: 'dots' | 'waves' | 'poly'; density: number; scale: number; seed: number }
+  | { type: 'shader'; preset: 'aurora' | 'nebula' | 'noise' | 'starfield'; speed: number; scale: number; seed: number }
+  | { type: 'pattern'; preset: 'dots' | 'waves' | 'poly' | 'rain' | 'contour' | 'meta'; density: number; scale: number; seed: number }
 
 /** Appearance-only snapshot a saved profile restores (wallpaper files are
  *  machine-local and deliberately excluded). */
@@ -152,12 +154,13 @@ interface ProfileAppearance {
   headerBarOpacity: number
 }
 interface ProfileEntry { id: string; name: string; createdAt: string; config: ProfileAppearance }
-interface RotationItem { file: string; thumb: string }
+interface RotationItem { file: string; thumb: string; bgMode?: BgMode; excluded?: boolean }
 interface RotationConfig {
   enabled: boolean
   mode: 'shuffle' | 'order'
   interval: 'reload' | 'hourly' | 'daily' | 'weekly'
   current: number
+  activeFile: string | null
   items: RotationItem[]
   lastRotate: string | null
 }
@@ -179,7 +182,7 @@ interface UrlRefreshConfig {
   last: string | null
 }
 
-interface ThemeConfig {
+export interface ThemeConfig {
   /** Saved HSL theme color; null means "use the system theme". */
   color: [number, number, number] | null
   taskHighlight: TaskHighlight
@@ -292,7 +295,7 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   captionInk: 'auto',
   protectThirdParty: true,
   profiles: [],
-  rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, items: [], lastRotate: null },
+  rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, activeFile: null, items: [], lastRotate: null },
   urlRefresh: { enabled: false, url: '', last: null },
   schedule: { enabled: false, mode: 'time', dayProfile: null, nightProfile: null, dayStart: '07:00', nightStart: '19:00' },
   schemeOverride: 'auto',
@@ -307,8 +310,23 @@ export const DEFAULT_CONFIG: ThemeConfig = {
 // probing whenever the release could not be determined — see `client/host-compat/`.
 const dataDir = (): string => dshHomePath(DATA_DIR)
 const configPath = (): string => dshHomePath(DATA_DIR, CONFIG_FILE)
-const wallpaperPath = (): string => dshHomePath(DATA_DIR, WALLPAPER_FILE)
-const videoPathFor = (mime: string | null): string => dshHomePath(DATA_DIR, videoFileName(mime))
+/** Only server-issued, validated library ids can own a media directory. No
+ *  process-global "current" side: different clients can follow different OSes. */
+interface Slot { id: string; side: ThemeSide }
+interface Library {
+  version: 4
+  id: string
+  policy: PairPolicy | null
+  themes: Partial<Record<ThemeSide, ThemeConfig>>
+}
+const isLibraryId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)
+const slotToken = ({ id, side }: Slot) => id ? `${id}-${side}` : ''
+const mediaRoute = (slot: Slot, route: string) => slot.id ? `${route}?scope=${slotToken(slot)}` : route
+const mediaPath = ({ id, side }: Slot, ...parts: string[]) => id
+  ? dshHomePath(DATA_DIR, `themes-${id}`, side, ...parts)
+  : dshHomePath(DATA_DIR, ...parts)
+const wallpaperPath = (slot: Slot): string => mediaPath(slot, WALLPAPER_FILE)
+const videoPathFor = (slot: Slot, mime: string | null): string => mediaPath(slot, videoFileName(mime))
 const fontPathFor = (mime: string | null): string => dshHomePath(DATA_DIR, fontFileName(mime))
 
 const exists = async (p: string): Promise<boolean> => { try { await access(p); return true } catch { return false } }
@@ -331,12 +349,12 @@ const readHead = async (p: string, n: number): Promise<Buffer | null> => {
 
 /** Locate the stored video: the recorded MIME decides the expected name; a
  *  legacy extensionless wallpaper.video is renamed on first access. */
-async function findVideoFile(): Promise<{ path: string; mime: string | null } | null> {
-  const cfg = await readConfig()
-  const expected = videoPathFor(cfg.videoMime)
+async function findVideoFile(slot: Slot): Promise<{ path: string; mime: string | null } | null> {
+  const cfg = await readConfig(slot)
+  const expected = videoPathFor(slot, cfg.videoMime)
   if (await exists(expected)) return { path: expected, mime: cfg.videoMime }
   for (const name of VIDEO_CANDIDATES) {
-    const p = dshHomePath(DATA_DIR, name)
+    const p = mediaPath(slot, name)
     if (!(await exists(p))) continue
     if (cfg.videoMime !== null && name !== videoFileName(cfg.videoMime)) {
       // Stray file from a lost config write: adopt it via rename.
@@ -348,11 +366,8 @@ async function findVideoFile(): Promise<{ path: string; mime: string | null } | 
       // resolves by name instead of serving the file as an octet stream.
       const mime = mimeForVideoFile(name)
       if (mime !== null) {
-        const fresh = await readConfig()
-        if (fresh.videoMime !== mime) {
-          fresh.videoMime = mime
-          await writeConfig(fresh)
-        }
+        const fresh = await readConfig(slot)
+        if (fresh.videoMime !== mime) await writeConfig(slot, { ...fresh, videoMime: mime })
         return { path: p, mime }
       }
     }
@@ -373,7 +388,7 @@ function clamp(n: unknown, lo: number, hi: number, def: number): number {
  *  sniffed answer is renamed into place and persisted, so later lookups
  *  resolve by name (mirrors the video slot's recovery). */
 async function findFontFile(): Promise<{ path: string; mime: string } | null> {
-  const cfg = await readConfig()
+  const cfg = fontOwner(await readLibrary())
   if (cfg.fontMime !== null) {
     const expected = fontPathFor(cfg.fontMime)
     if (await exists(expected)) return { path: expected, mime: cfg.fontMime }
@@ -396,11 +411,7 @@ async function findFontFile(): Promise<{ path: string; mime: string } | null> {
     }
     // Record the MIME server-side (mirrors the video slot) so the next lookup
     // resolves by name instead of re-sniffing.
-    const fresh = await readConfig()
-    if (fresh.fontMime !== sniffed) {
-      fresh.fontMime = sniffed
-      await writeConfig(fresh)
-    }
+    if (cfg.fontMime !== sniffed) await recordFontMime(sniffed)
     return { path: target, mime: sniffed }
   }
   return null
@@ -638,7 +649,7 @@ function normalizeRotation(raw: unknown): RotationConfig {
       if (file === null) continue
       items.push({
         file,
-        thumb: typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= MAX_THUMB_BYTES ? it.thumb : '',
+        thumb: sanitizeThumb(it.thumb), ...itemOptions(it),
       })
     }
   }
@@ -646,7 +657,8 @@ function normalizeRotation(raw: unknown): RotationConfig {
     enabled: r.enabled === true,
     mode: r.mode === 'order' ? 'order' : 'shuffle',
     interval: r.interval === 'reload' || r.interval === 'hourly' || r.interval === 'weekly' ? r.interval : 'daily',
-    current: typeof r.current === 'number' && isFinite(r.current) && r.current >= 0 ? Math.floor(r.current) : 0,
+    current: Math.floor(clamp(r.current, 0, Math.max(0, items.length - 1), 0)),
+    activeFile: items.find(it => it.file === r.activeFile)?.file ?? null,
     items,
     lastRotate: typeof r.lastRotate === 'string' ? r.lastRotate : null,
   }
@@ -696,14 +708,32 @@ async function ensureDir(): Promise<void> {
 // a looping video otherwise re-reads and re-parses the JSON on every request.
 // Invalidation is mtime-driven, plus an explicit drop in writeConfig below.
 let configCacheKey: { mtimeMs: number; size: number } | null = null
-let configCacheValue: ThemeConfig | null = null
+let configCacheValue: Library | null = null
 
 function dropConfigCache(): void {
   configCacheKey = null
   configCacheValue = null
 }
 
-async function readConfig(): Promise<ThemeConfig> {
+function legacyLibrary(single: ThemeConfig): Library {
+  return { version: 4, id: '', policy: null, themes: { single } }
+}
+
+function parseLibrary(raw: unknown): Library {
+  const doc = raw as Partial<Library> | null
+  if (doc?.version !== 4) return legacyLibrary(normalizeConfig(raw))
+  if (!isLibraryId(doc.id)) throw new Error('invalid theme library id')
+  const policy = doc.policy === null ? null : normalizePolicy(doc.policy)
+  const themes: Library['themes'] = {}
+  for (const side of themeSides(policy)) {
+    const config = doc.themes?.[side]
+    if (!config || typeof config !== 'object') throw new Error(`missing theme: ${side}`)
+    themes[side] = normalizeConfig(config)
+  }
+  return { version: 4, id: doc.id, policy, themes }
+}
+
+async function readLibrary(): Promise<Library> {
   await ensureDir()
   const file = configPath()
   // Only a genuine PARSE failure may count as corruption. A stat/read failure
@@ -730,10 +760,10 @@ async function readConfig(): Promise<ThemeConfig> {
     // shallow copy shares those arrays with DEFAULT_CONFIG itself — the
     // module-level defaults would then carry ghost pool items forever.
     dropConfigCache()
-    return structuredClone(DEFAULT_CONFIG)
+    return legacyLibrary(structuredClone(DEFAULT_CONFIG))
   }
   try {
-    const parsed = normalizeConfig(JSON.parse(text))
+    const parsed = parseLibrary(JSON.parse(text))
     configCacheKey = key
     configCacheValue = parsed
     return parsed
@@ -750,7 +780,7 @@ async function readConfig(): Promise<ThemeConfig> {
       // Unmovable file: the defaults below are still the right answer.
     }
     dropConfigCache()
-    return structuredClone(DEFAULT_CONFIG)
+    return legacyLibrary(structuredClone(DEFAULT_CONFIG))
   }
 }
 
@@ -792,20 +822,14 @@ function warnUnknownConfigKeys(raw: unknown, normalized: ThemeConfig): void {
 // silently resets every setting to the defaults (which is exactly how a
 // "my whole theme reverted" report looks). rename() is atomic on the same
 // filesystem, so the reader always sees either the old or the new full file.
-async function writeConfig(config: ThemeConfig): Promise<boolean> {
+async function writeLibrary(doc: Library): Promise<boolean> {
   await ensureDir()
-  // Drop the cache BEFORE writing: callers mutate the object readConfig handed
-  // out (rotation add/remove, the MIME write-backs below), so a FAILED write
-  // would leave the cache describing changes the disk never got — and with the
-  // file's mtime unchanged (or under the coarse mtime granularity some
-  // filesystems hand back for back-to-back writes), that stale entry keeps
-  // hitting until the next successful write.
+  // Neither a failed write nor a read racing the rename may poison the cache.
   dropConfigCache()
   const tmp = `${configPath()}.tmp`
   try {
-    const normalized = normalizeConfig(config)
-    warnUnknownConfigKeys(config, normalized)
-    await writeFile(tmp, JSON.stringify(normalized, null, 2), 'utf8')
+    // Leave existing single-theme installations in the original flat format.
+    await writeFile(tmp, JSON.stringify(doc.id ? doc : doc.themes.single, null, 2), 'utf8')
     await rename(tmp, configPath())
     return true
   } catch (e) {
@@ -814,15 +838,60 @@ async function writeConfig(config: ThemeConfig): Promise<boolean> {
     // config: it would be picked up by any later scan of the data directory.
     try { await rm(tmp, { force: true }) } catch { /* best effort */ }
     return false
+  } finally {
+    dropConfigCache()
   }
+}
+
+// Serialize the read-modify-rename, not downloads. Late writes from another
+// generation (including a delayed slider save) cannot replace a new import.
+let pendingWrite = Promise.resolve(true)
+function changeLibrary(id: string, change: (doc: Library) => Library): Promise<boolean> {
+  pendingWrite = pendingWrite.then(async () => {
+    const doc = await readLibrary()
+    return doc.id === id && writeLibrary(change(doc))
+  }).catch(e => { console.error('dsh-any-background: could not update themes', e); return false })
+  return pendingWrite
+}
+
+function identifySlot(doc: Library, token: unknown): Slot | null {
+  for (const side of themeSides(doc.policy)) {
+    const slot = { id: doc.id, side }
+    if (slotToken(slot) === (token ?? '')) return slot
+  }
+  return null
+}
+
+async function readConfig(slot: Slot): Promise<ThemeConfig> {
+  const doc = await readLibrary()
+  const cfg = doc.themes[slot.side]
+  if (doc.id !== slot.id || !cfg) throw new Error('theme replaced; reload the page')
+  return cfg
+}
+
+function writeConfig(slot: Slot, config: ThemeConfig): Promise<boolean> {
+  const normalized = normalizeConfig(config)
+  warnUnknownConfigKeys(config, normalized)
+  return changeLibrary(slot.id, doc => ({ ...doc, themes: { ...doc.themes, [slot.side]: normalized } }))
+}
+
+// Custom font bytes are machine-local, not embedded in a portable theme. Only
+// the enable switch belongs to each side; the actual file format is shared.
+const fontOwner = (doc: Library) => doc.themes.single ?? doc.themes.light!
+async function recordFontMime(fontMime: string | null): Promise<boolean> {
+  return changeLibrary((await readLibrary()).id, doc => {
+    const themes = { ...doc.themes }
+    for (const side of themeSides(doc.policy)) themes[side] = { ...themes[side]!, fontMime }
+    return { ...doc, themes }
+  })
 }
 
 /** The wallpaper slot is served over HTTP (never shipped as base64 inside the
  *  read RPC): the browser decodes it natively through the same pipeline as any
  *  <img>, so boot only transfers a tiny URL instead of the whole image. */
-async function wallpaperServeUrl(): Promise<string | null> {
+async function wallpaperServeUrl(slot: Slot): Promise<string | null> {
   try {
-    return (await stat(wallpaperPath())).size > 0 ? WALLPAPER_ROUTE : null
+    return (await stat(wallpaperPath(slot))).size > 0 ? mediaRoute(slot, WALLPAPER_ROUTE) : null
   } catch {
     return null
   }
@@ -836,15 +905,15 @@ async function wallpaperServeUrl(): Promise<string | null> {
  *  the slot's mtime/size are rewritten on every copy. Cached by stat stamp so a
  *  boot with a multi-MB wallpaper hashes once, not on every `read`. */
 let wallpaperKeyCache: { stamp: string; key: string } | null = null
-async function activeWallpaperKey(): Promise<string | null> {
+async function activeWallpaperKey(slot: Slot): Promise<string | null> {
   try {
-    const st = await stat(wallpaperPath())
+    const st = await stat(wallpaperPath(slot))
     if (st.size === 0) return null
-    const stamp = `${st.mtimeMs}:${st.size}`
+    const stamp = `${slotToken(slot)}:${st.ino}:${st.mtimeMs}:${st.size}`
     if (wallpaperKeyCache?.stamp === stamp) return wallpaperKeyCache.key
     const hash = createHash('sha256')
     await new Promise<void>((resolve, reject) => {
-      const stream = createReadStream(wallpaperPath())
+      const stream = createReadStream(wallpaperPath(slot))
       stream.on('data', chunk => hash.update(chunk))
       stream.on('error', reject)
       stream.on('end', () => resolve())
@@ -858,16 +927,18 @@ async function activeWallpaperKey(): Promise<string | null> {
 }
 
 /** Persist a wallpaper (null removes it); false keeps the previous file. */
-async function writeWallpaper(dataUrl: string | null): Promise<boolean> {
+async function writeWallpaper(slot: Slot, dataUrl: string | null): Promise<boolean> {
   await ensureDir()
   try {
     if (dataUrl === null) {
-      await rm(wallpaperPath(), { force: true })
+      await rm(wallpaperPath(slot), { force: true })
+      await clearPoolBinding(slot)
       return true
     }
-    const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
-    if (!m) return false
-    await writeFile(wallpaperPath(), Buffer.from(m[1]!, 'base64'))
+    const bytes = decodeImageDataUrl(dataUrl)
+    if (!bytes) return false
+    await writeFile(wallpaperPath(slot), bytes)
+    await clearPoolBinding(slot)
     return true
   } catch (e) {
     console.error(`dsh-any-background: failed to write "${WALLPAPER_FILE}"`, e)
@@ -901,9 +972,9 @@ function isImageBytes(buf: Buffer): boolean {
  *  rotation keep working through the single active slot. The response carries
  *  the serve URL, never the bytes. null removes the wallpaper.
  *  Returns { ok, wallpaperUrl?, wallpaperKey?, error? }. */
-async function writeWallpaperFromUrl(url: string | null): Promise<{ ok: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; error?: string }> {
+async function writeWallpaperFromUrl(slot: Slot, url: string | null): Promise<{ ok: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; error?: string }> {
   if (url === null) {
-    const ok = await writeWallpaper(null)
+    const ok = await writeWallpaper(slot, null)
     return { ok, wallpaperUrl: null, error: ok ? undefined : 'remove failed' }
   }
   let u: URL
@@ -937,12 +1008,13 @@ async function writeWallpaperFromUrl(url: string | null): Promise<{ ok: boolean;
   // Write the downloaded bytes straight to disk — no base64 string round-trip.
   await ensureDir()
   try {
-    await writeFile(wallpaperPath(), buf)
+    await writeFile(wallpaperPath(slot), buf)
   } catch (e) {
     console.error('dsh-any-background: failed to write the downloaded wallpaper', e)
     return { ok: false, error: 'write failed' }
   }
-  return { ok: true, wallpaperUrl: WALLPAPER_ROUTE, wallpaperKey: await activeWallpaperKey() }
+  await clearPoolBinding(slot)
+  return { ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot) }
 }
 
 // ── Wallpaper rotation pool ───────────────────────────────────────────────────
@@ -951,10 +1023,15 @@ async function writeWallpaperFromUrl(url: string | null): Promise<{ ok: boolean;
 // file over wallpaper.jpg, so every downstream path (boot restore, theme
 // export, color extraction) keeps working through the single active slot.
 
-const rotationDir = (): string => dshHomePath(DATA_DIR, ROTATION_DIR)
+const rotationDir = (slot: Slot): string => mediaPath(slot, ROTATION_DIR)
 
-async function ensureRotationDir(): Promise<void> {
-  try { await mkdir(rotationDir(), { recursive: true }) } catch { /* read paths tolerate absence */ }
+async function ensureRotationDir(slot: Slot): Promise<void> {
+  try { await mkdir(rotationDir(slot), { recursive: true }) } catch { /* read paths tolerate absence */ }
+}
+
+async function clearPoolBinding(slot: Slot): Promise<void> {
+  const cfg = await readConfig(slot)
+  if (cfg.rotation.activeFile) await writeConfig(slot, { ...cfg, rotation: { ...cfg.rotation, activeFile: null } })
 }
 
 function imageExtFor(mime: string): string {
@@ -970,7 +1047,7 @@ function decodeImageDataUrl(dataUrl: unknown): Buffer | null {
   const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
   if (!m) return null
   const buf = Buffer.from(m[1]!, 'base64')
-  return buf.length > 0 ? buf : null
+  return buf.length <= WALLPAPER_UPLOAD_MAX && isImageBytes(buf) ? buf : null
 }
 
 /** Persist a thumbnail string only when it is a small inline image data URL. */
@@ -978,59 +1055,59 @@ function sanitizeThumb(thumb: unknown): string {
   return typeof thumb === 'string' && thumb.startsWith('data:image/') && thumb.length <= MAX_THUMB_BYTES ? thumb : ''
 }
 
-async function handleRotationAdd(payload: unknown): Promise<{ ok: boolean; index?: number; items?: RotationItem[]; error?: string }> {
+async function handleRotationAdd(slot: Slot, payload: unknown): Promise<{ ok: boolean; index?: number; items?: RotationItem[]; error?: string }> {
   const buf = decodeImageDataUrl((payload as { dataUrl?: unknown } | null)?.dataUrl)
   if (buf === null) return { ok: false, error: 'invalid image' }
   const thumb = sanitizeThumb((payload as { thumb?: unknown } | null)?.thumb)
   await ensureDir()
-  await ensureRotationDir()
-  const cfg = await readConfig()
+  await ensureRotationDir(slot)
+  const cfg = await readConfig(slot)
   if (cfg.rotation.items.length >= MAX_ROTATION_ITEMS) return { ok: false, error: 'too many items' }
   // Millisecond timestamp + random suffix: two tabs adding in the same
   // millisecond must not overwrite each other's pool file.
   const file = `wp-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}.${imageExtFor(sniffImageMime(buf))}`
   try {
-    await writeFile(dshHomePath(DATA_DIR, ROTATION_DIR, file), buf)
+    await writeFile(mediaPath(slot, ROTATION_DIR, file), buf)
   } catch (e) {
     console.error('dsh-any-background: failed to write a rotation wallpaper', e)
     return { ok: false, error: 'write failed' }
   }
   // Read-modify-write so a concurrent client config write cannot drop the item.
-  const fresh = await readConfig()
-  fresh.rotation.items.push({ file, thumb })
-  if (!(await writeConfig(fresh))) return { ok: false, error: 'config write failed' }
-  return { ok: true, index: fresh.rotation.items.length - 1, items: fresh.rotation.items }
+  const fresh = await readConfig(slot)
+  const items = [...fresh.rotation.items, { file, thumb }]
+  if (!(await writeConfig(slot, { ...fresh, rotation: { ...fresh.rotation, items } }))) return { ok: false, error: 'config write failed' }
+  return { ok: true, index: items.length - 1, items }
 }
 
-async function handleRotationRemove(payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
+async function handleRotationRemove(slot: Slot, payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
   const idx = (payload as { index?: unknown } | null)?.index
   if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
-  const cfg = await readConfig()
+  const cfg = structuredClone(await readConfig(slot))
   const i = Math.floor(idx)
   if (i < 0 || i >= cfg.rotation.items.length) return { ok: false, error: 'not found' }
   const [removed] = cfg.rotation.items.splice(i, 1)
   cfg.rotation.current = Math.max(0, Math.min(cfg.rotation.current >= i ? cfg.rotation.current - 1 : cfg.rotation.current, Math.max(0, cfg.rotation.items.length - 1)))
+  if (!(await writeConfig(slot, cfg))) return { ok: false, error: 'config write failed' }
   if (removed !== undefined) {
-    try { await rm(dshHomePath(DATA_DIR, ROTATION_DIR, removed.file), { force: true }) } catch { /* already gone */ }
+    try { await rm(mediaPath(slot, ROTATION_DIR, removed.file), { force: true }) } catch { /* already gone */ }
   }
-  if (!(await writeConfig(cfg))) return { ok: false, error: 'config write failed' }
   return { ok: true, items: cfg.rotation.items }
 }
 
 /** Activate a rotation item: copy its bytes over the active wallpaper slot and
  *  return the serve URL so the client applies it live (bytes never round-trip
  *  through the RPC response). */
-async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; error?: string }> {
+async function handleRotationSet(slot: Slot, payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; error?: string }> {
   const idx = (payload as { index?: unknown } | null)?.index
   if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
-  const cfg = await readConfig()
+  const cfg = await readConfig(slot)
   const i = Math.floor(idx)
   const item = cfg.rotation.items[i]
   if (item === undefined) return { ok: false, error: 'not found' }
   try {
     // copyFile streams kernel-side; the old read-into-memory/write path put
     // every multi-MB pool image through the heap on each activation.
-    await copyFile(dshHomePath(DATA_DIR, ROTATION_DIR, item.file), wallpaperPath())
+    await copyFile(mediaPath(slot, ROTATION_DIR, item.file), wallpaperPath(slot))
   } catch (e) {
     console.error('dsh-any-background: failed to activate a rotation wallpaper', e)
     const missing = typeof e === 'object' && e !== null && (e as { code?: string }).code === 'ENOENT'
@@ -1044,18 +1121,19 @@ async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallp
   // re-opens the reload race the client's debounced save already closes — the
   // wallpaper slot is switched either way, so this must not fail the response.
   try {
-    const fresh = await readConfig()
-    if (fresh.rotation.items[i] !== undefined) {
+    const fresh = await readConfig(slot)
+    if (fresh.rotation.items[i]?.file === item.file) {
       const merged: ThemeConfig = {
         ...fresh,
-        rotation: { ...fresh.rotation, current: i, lastRotate: fresh.rotation.lastRotate ?? new Date().toISOString() },
+        backgroundType: 'image',
+        rotation: { ...fresh.rotation, current: i, activeFile: item.file, lastRotate: fresh.rotation.lastRotate ?? new Date().toISOString() },
       }
-      if (!(await writeConfig(merged))) {
+      if (!(await writeConfig(slot, merged))) {
         console.warn('dsh-any-background: rotation cursor did not persist (the client save will catch up)')
       }
     }
   } catch { /* best effort — see above */ }
-  return { ok: true, wallpaperUrl: WALLPAPER_ROUTE, wallpaperKey: await activeWallpaperKey() }
+  return { ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot) }
 }
 
 /** Replace the whole rotation pool from an imported theme (v3 export): each
@@ -1065,10 +1143,10 @@ async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallp
  *  semantics — the rotation state lands exactly as it left the source machine
  *  (a v2 export could not carry pool bytes, so its entries pointed at files
  *  that never travelled and every activation failed with 'file missing'). */
-async function handleRotationRestore(payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
+async function handleRotationRestore(slot: Slot, payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
   const raw = (payload as { items?: unknown } | null)?.items
   if (!Array.isArray(raw)) return { ok: false, error: 'invalid payload' }
-  const entries: Array<{ file: string; thumb: string; buf: Buffer }> = []
+  const entries: Array<RotationItem & { buf: Buffer }> = []
   for (const it of raw.slice(0, MAX_ROTATION_ITEMS)) {
     const e = (it ?? {}) as { file?: unknown; thumb?: unknown; dataUrl?: unknown }
     const file = safeRotationFile(e.file)
@@ -1076,19 +1154,19 @@ async function handleRotationRestore(payload: unknown): Promise<{ ok: boolean; i
     if (entries.some(x => x.file === file)) continue
     const buf = decodeImageDataUrl(e.dataUrl)
     if (buf === null) return { ok: false, error: 'invalid image' }
-    entries.push({ file, thumb: sanitizeThumb(e.thumb), buf })
+    entries.push({ file, thumb: sanitizeThumb(e.thumb), ...itemOptions(e), buf })
   }
   await ensureDir()
-  await ensureRotationDir()
-  if (await exists(rotationDir())) {
-    for (const name of await readdir(rotationDir())) {
+  await ensureRotationDir(slot)
+  if (await exists(rotationDir(slot))) {
+    for (const name of await readdir(rotationDir(slot))) {
       if (!entries.some(x => x.file === name)) {
-        await rm(dshHomePath(DATA_DIR, ROTATION_DIR, name), { force: true })
+        await rm(mediaPath(slot, ROTATION_DIR, name), { force: true })
       }
     }
   }
   try {
-    for (const e of entries) await writeFile(dshHomePath(DATA_DIR, ROTATION_DIR, e.file), e.buf)
+    for (const e of entries) await writeFile(mediaPath(slot, ROTATION_DIR, e.file), e.buf)
   } catch (err) {
     console.error('dsh-any-background: failed to restore the rotation pool', err)
     return { ok: false, error: 'write failed' }
@@ -1096,8 +1174,8 @@ async function handleRotationRestore(payload: unknown): Promise<{ ok: boolean; i
   // Merge the rebuilt item list into the FRESHEST on-disk config — the same
   // read-modify-write idiom as the other rotation handlers, so a concurrent
   // slider save cannot be clobbered. The cursor clamps into the new range.
-  const items = entries.map(e => ({ file: e.file, thumb: e.thumb }))
-  const fresh = await readConfig()
+  const items = entries.map(({ buf: _bytes, ...item }) => item)
+  const fresh = await readConfig(slot)
   const merged: ThemeConfig = {
     ...fresh,
     rotation: {
@@ -1106,12 +1184,12 @@ async function handleRotationRestore(payload: unknown): Promise<{ ok: boolean; i
       items,
     },
   }
-  if (!(await writeConfig(merged))) return { ok: false, error: 'config write failed' }
+  if (!(await writeConfig(slot, merged))) return { ok: false, error: 'config write failed' }
   return { ok: true, items }
 }
 
-async function videoUrl(): Promise<string | null> {
-  return (await findVideoFile()) ? VIDEO_ROUTE : null
+async function videoUrl(slot: Slot): Promise<string | null> {
+  return (await findVideoFile(slot)) ? mediaRoute(slot, VIDEO_ROUTE) : null
 }
 
 /** Guess a video MIME from the URL's path extension (fallback for servers that
@@ -1129,7 +1207,7 @@ function videoMimeFromUrl(u: URL): string | null {
 /** Download a background video from a network URL and store it in the video
  *  slot (streamed to a temp file — never buffered whole), then record the MIME
  *  in the config so findVideoFile/serve resolve immediately. */
-async function writeVideoFromUrl(url: string | null): Promise<{ ok: boolean; mime?: string; error?: string }> {
+async function writeVideoFromUrl(slot: Slot, url: string | null): Promise<{ ok: boolean; mime?: string; error?: string }> {
   if (url === null) return { ok: false, error: 'invalid url' }
   let u: URL
   try { u = new URL(url) } catch { return { ok: false, error: 'invalid url' } }
@@ -1152,8 +1230,8 @@ async function writeVideoFromUrl(url: string | null): Promise<{ ok: boolean; mim
   const declared = Number(res.headers.get('content-length') ?? '')
   if (Number.isFinite(declared) && declared > VIDEO_FETCH_MAX) return { ok: false, error: 'too large' }
   await ensureDir()
-  const tmp = dshHomePath(DATA_DIR, VIDEO_DOWNLOAD_TMP)
-  const target = videoPathFor(mime)
+  const tmp = mediaPath(slot, VIDEO_DOWNLOAD_TMP)
+  const target = videoPathFor(slot, mime)
   try {
     if (res.body === null) return { ok: false, error: 'empty response' }
     const out = createWriteStream(tmp)
@@ -1197,18 +1275,15 @@ async function writeVideoFromUrl(url: string | null): Promise<{ ok: boolean; mim
     if (failed) return { ok: false, error: 'read failed' }
     // One video owns the slot: clear every other variant, then promote.
     for (const name of VIDEO_CANDIDATES) {
-      const p = dshHomePath(DATA_DIR, name)
+      const p = mediaPath(slot, name)
       if (p !== target) await rm(p, { force: true })
     }
     await rm(target, { force: true }) // Windows rename refuses to overwrite
     await rename(tmp, target)
     // Record the MIME server-side so the serve route resolves the correct
     // file even before the client's next config write lands.
-    const cfg = await readConfig()
-    if (cfg.videoMime !== mime) {
-      cfg.videoMime = mime
-      await writeConfig(cfg)
-    }
+    const cfg = await readConfig(slot)
+    if (cfg.videoMime !== mime) await writeConfig(slot, { ...cfg, videoMime: mime })
     return { ok: true, mime }
   } catch (e) {
     console.error('dsh-any-background: failed to download the background video', e)
@@ -1219,18 +1294,18 @@ async function writeVideoFromUrl(url: string | null): Promise<{ ok: boolean; mim
 
 /** Persist a video from a data URL (null removes every variant); only used
  *  for removal and small legacy/import payloads. */
-async function writeVideo(dataUrl: string | null): Promise<boolean> {
+async function writeVideo(slot: Slot, dataUrl: string | null): Promise<boolean> {
   await ensureDir()
   try {
     if (dataUrl === null) {
-      for (const name of VIDEO_CANDIDATES) await rm(dshHomePath(DATA_DIR, name), { force: true })
+      for (const name of VIDEO_CANDIDATES) await rm(mediaPath(slot, name), { force: true })
       return true
     }
     const m = /^data:(video\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
     if (!m) return false
-    const target = videoPathFor(m[1]!)
+    const target = videoPathFor(slot, m[1]!)
     for (const name of VIDEO_CANDIDATES) {
-      const p = dshHomePath(DATA_DIR, name)
+      const p = mediaPath(slot, name)
       if (p !== target) await rm(p, { force: true })
     }
     await writeFile(target, Buffer.from(m[2]!, 'base64'))
@@ -1267,7 +1342,7 @@ function rejectOversizedUpload(req: any, res: any, fail: () => void, limit: stri
 
 /** Stream the stored video: correct MIME, no caching, Range answers so the
  *  browser can seek (snapshot capture does). */
-async function serveVideo(req: any, res: any): Promise<void> {
+async function serveVideo(req: any, res: any, slot: Slot): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     // A POST here means the exact-matched upload route is missing from this
     // process (old build): tell the user to restart instead of a bare 405.
@@ -1276,7 +1351,7 @@ async function serveVideo(req: any, res: any): Promise<void> {
     return
   }
   try {
-    const found = await findVideoFile()
+    const found = await findVideoFile(slot)
     if (found === null) {
       res.writeHead(404)
       res.end('no background video stored')
@@ -1319,7 +1394,7 @@ async function serveVideo(req: any, res: any): Promise<void> {
 
 /** Accept a raw video upload (POST): pipe the body into a temp file, then
  *  rename it into the MIME-derived slot. Aborted transfers clean up. */
-async function handleVideoUpload(req: any, res: any): Promise<void> {
+async function handleVideoUpload(req: any, res: any, slot: Slot): Promise<void> {
   if (req.method !== 'POST') {
     res.writeHead(405)
     res.end()
@@ -1336,8 +1411,8 @@ async function handleVideoUpload(req: any, res: any): Promise<void> {
   try {
     await ensureDir()
     // Own temp file: a concurrent wallpaper upload must not corrupt this one.
-    const tmp = dshHomePath(DATA_DIR, VIDEO_UPLOAD_TMP)
-    const target = videoPathFor(mime)
+    const tmp = mediaPath(slot, VIDEO_UPLOAD_TMP)
+    const target = videoPathFor(slot, mime)
     const out = createWriteStream(tmp)
     let received = 0
     let failed = false
@@ -1366,7 +1441,7 @@ async function handleVideoUpload(req: any, res: any): Promise<void> {
       try {
         // One video owns the slot: clear every other variant, then promote.
         for (const name of VIDEO_CANDIDATES) {
-          const p = dshHomePath(DATA_DIR, name)
+          const p = mediaPath(slot, name)
           if (p !== target) await rm(p, { force: true })
         }
         // Windows rename refuses to overwrite (EEXIST): drop the old one first.
@@ -1375,11 +1450,8 @@ async function handleVideoUpload(req: any, res: any): Promise<void> {
         // Record the MIME server-side right away (mirrors writeVideoFromUrl), so
         // a reload between this response and the client's next config write
         // still resolves the correct file instead of renaming it by the old MIME.
-        const cfg = await readConfig()
-        if (cfg.videoMime !== mime) {
-          cfg.videoMime = mime
-          await writeConfig(cfg)
-        }
+        const cfg = await readConfig(slot)
+        if (cfg.videoMime !== mime) await writeConfig(slot, { ...cfg, videoMime: mime })
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
       } catch (e) {
@@ -1396,14 +1468,14 @@ async function handleVideoUpload(req: any, res: any): Promise<void> {
 
 /** Stream the stored wallpaper: sniffed MIME, no caching (uploads and rotation
  *  replace the file in place). */
-async function serveWallpaper(req: any, res: any): Promise<void> {
+async function serveWallpaper(req: any, res: any, slot: Slot): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ ok: false, error: 'wallpaper route only serves GET/HEAD' }))
     return
   }
   try {
-    const st = await stat(wallpaperPath())
+    const st = await stat(wallpaperPath(slot))
     if (st.size === 0) {
       res.writeHead(404)
       res.end()
@@ -1411,7 +1483,7 @@ async function serveWallpaper(req: any, res: any): Promise<void> {
     }
     // Stream just the first 16 bytes so MIME sniffing never pulls a multi-MB
     // wallpaper into memory.
-    const head = await readHead(wallpaperPath(), 16)
+    const head = await readHead(wallpaperPath(slot), 16)
     if (head === null) {
       res.writeHead(404)
       res.end('no wallpaper stored')
@@ -1420,7 +1492,7 @@ async function serveWallpaper(req: any, res: any): Promise<void> {
     const mime = sniffImageMime(head)
     res.writeHead(200, { 'Content-Type': mime, 'Content-Length': st.size, 'Cache-Control': 'no-store' })
     if (req.method === 'HEAD') { res.end(); return }
-    createReadStream(wallpaperPath()).pipe(res)
+    createReadStream(wallpaperPath(slot)).pipe(res)
   } catch {
     res.writeHead(404)
     res.end('no wallpaper stored')
@@ -1429,7 +1501,7 @@ async function serveWallpaper(req: any, res: any): Promise<void> {
 
 /** Accept a raw wallpaper upload (POST): pipe the body straight into the
  *  wallpaper slot — no base64 inflation, original pixels preserved. */
-async function handleWallpaperUpload(req: any, res: any): Promise<void> {
+async function handleWallpaperUpload(req: any, res: any, slot: Slot): Promise<void> {
   if (req.method !== 'POST') {
     res.writeHead(405)
     res.end()
@@ -1445,7 +1517,7 @@ async function handleWallpaperUpload(req: any, res: any): Promise<void> {
   }
   try {
     await ensureDir()
-    const tmp = dshHomePath(DATA_DIR, UPLOAD_TMP)
+    const tmp = mediaPath(slot, UPLOAD_TMP)
     const out = createWriteStream(tmp)
     let received = 0
     let failed = false
@@ -1490,10 +1562,11 @@ async function handleWallpaperUpload(req: any, res: any): Promise<void> {
           return
         }
         // Windows rename refuses to overwrite (EEXIST): drop the old one first.
-        await rm(wallpaperPath(), { force: true })
-        await rename(tmp, wallpaperPath())
+        await rm(wallpaperPath(slot), { force: true })
+        await rename(tmp, wallpaperPath(slot))
+        await clearPoolBinding(slot)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, wallpaperUrl: WALLPAPER_ROUTE, wallpaperKey: await activeWallpaperKey() }))
+        res.end(JSON.stringify({ ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot) }))
       } catch (e) {
         console.error('dsh-any-background: failed to finalize the wallpaper upload', e)
         void rm(tmp, { force: true })
@@ -1510,7 +1583,7 @@ async function handleWallpaperUpload(req: any, res: any): Promise<void> {
  *  through the same pattern fence the config sanitizer uses (bare file name
  *  with a known image extension), so there is no path traversal; unfenced like
  *  the other image serve routes (an <img> fetch carries no auth headers). */
-async function serveRotationFile(req: any, res: any): Promise<void> {
+async function serveRotationFile(req: any, res: any, slot: Slot): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405)
     res.end()
@@ -1528,7 +1601,7 @@ async function serveRotationFile(req: any, res: any): Promise<void> {
     return
   }
   try {
-    const p = dshHomePath(DATA_DIR, ROTATION_DIR, name)
+    const p = mediaPath(slot, ROTATION_DIR, name)
     const st = await stat(p)
     const head = await readHead(p, 12)
     if (head === null) throw new Error('unreadable')
@@ -1638,11 +1711,7 @@ async function handleFontUpload(req: any, res: any): Promise<void> {
         // Record the MIME server-side right away (mirrors the video slot), so a
         // reload between this response and the client's next config write still
         // resolves the correct file.
-        const cfg = await readConfig()
-        if (cfg.fontMime !== mime) {
-          cfg.fontMime = mime
-          await writeConfig(cfg)
-        }
+        await recordFontMime(mime)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, fontUrl: FONT_ROUTE, mime }))
       } catch (e) {
@@ -1662,12 +1731,7 @@ async function removeFontFile(): Promise<boolean> {
   try {
     for (const name of FONT_CANDIDATES) await rm(dshHomePath(DATA_DIR, name), { force: true })
     await rm(dshHomePath(DATA_DIR, FONT_UPLOAD_TMP), { force: true })
-    const cfg = await readConfig()
-    if (cfg.fontMime !== null) {
-      cfg.fontMime = null
-      await writeConfig(cfg)
-    }
-    return true
+    return await recordFontMime(null)
   } catch (e) {
     console.error('dsh-any-background: failed to remove the custom font', e)
     return false
@@ -1685,8 +1749,8 @@ const RPC_BODY_MAX = 300 * 1024 * 1024
  *  fallback and skips when this already advanced (the `rotated` flag).
  *  The due/next math is the SHARED implementation (`src/shared/rotation.ts`)
  *  so both halves can never disagree on a day/week boundary. */
-async function advanceRotationIfDue(): Promise<boolean> {
-  const cfg = await readConfig()
+async function advanceRotationIfDue(slot: Slot): Promise<boolean> {
+  const cfg = await readConfig(slot)
   const rot = cfg.rotation
   if (!rotationDue(rot)) return false
   const now = new Date()
@@ -1695,7 +1759,7 @@ async function advanceRotationIfDue(): Promise<boolean> {
   if (item === undefined) return false
   try {
     // copyFile streams kernel-side (see handleRotationSet).
-    await copyFile(dshHomePath(DATA_DIR, ROTATION_DIR, item.file), wallpaperPath())
+    await copyFile(mediaPath(slot, ROTATION_DIR, item.file), wallpaperPath(slot))
   } catch (e) {
     console.error('dsh-any-background: failed to advance the rotation pool', e)
     return false
@@ -1709,13 +1773,30 @@ async function advanceRotationIfDue(): Promise<boolean> {
   // in place would leave the cache describing a rotation the disk never got if
   // the write below fails.
   const merged: ThemeConfig = {
-    ...(await readConfig()),
-    rotation: { ...rot, current: idx, lastRotate: now.toISOString() },
+    ...(await readConfig(slot)),
+    backgroundType: 'image',
+    rotation: { ...rot, activeFile: item.file, current: idx, lastRotate: now.toISOString() },
   }
   // A failed write means lastRotate/current never land on disk — report "not
   // advanced" so the client-side fallback performs (and persists) the switch.
-  if (!(await writeConfig(merged))) return false
+  if (!(await writeConfig(slot, merged))) return false
   return true
+}
+
+/** Only a boot read advances 'reload'; exporting and switching must never do so. */
+async function themeSnapshot(doc: Library, env: ThemeEnvironment, hostInfo: Promise<HostInfo>, boot: boolean, requested?: unknown) {
+  const side = doc.policy === null ? 'single'
+    : requested === 'light' || requested === 'dark' ? requested : resolveVariant(doc.policy, env)
+  const slot: Slot = { id: doc.id, side }
+  const rotated = boot && await advanceRotationIfDue(slot)
+  const [wallpaperUrl, wallpaperKey, vidUrl, fntUrl, host] = await Promise.all([
+    wallpaperServeUrl(slot), activeWallpaperKey(slot), videoUrl(slot), fontUrl(), hostInfo,
+  ])
+  return {
+    config: await readConfig(slot), host, rotated, firstRun: !(await exists(configPath())),
+    wallpaperUrl, wallpaperKey, videoUrl: vidUrl, fontUrl: fntUrl,
+    scope: slotToken(slot), pair: doc.policy ? { ...doc.policy, id: doc.id, active: side } : null,
+  }
 }
 
 /** Dispatch one decoded RPC method to the matching persistence routine and
@@ -1727,46 +1808,54 @@ async function handleRpcMethod(
 ): Promise<{ ok: boolean; value?: unknown; error?: { code: string; message: string; details: object } }> {
   const method = endpoint.slice(`${NS}/`.length)
   try {
+    const args = (payload ?? {}) as { scope?: unknown; env?: ThemeEnvironment; patch?: unknown; targets?: unknown; side?: unknown }
+    const doc = await readLibrary()
+    const env = args.env ?? { dark: false, minutes: 0 }
+    if (method === 'read') return { ok: true, value: await themeSnapshot(doc, env, hostInfo, true) }
+    const slot = identifySlot(doc, args.scope)
+    if (!slot) return { ok: false, error: { code: 'stale-theme', message: 'theme replaced; reload the page', details: {} } }
     switch (method) {
-      case 'read': {
-        // Advance a due rotation BEFORE reading the wallpaper slot, so the
-        // restore on (re)load paints the new picture from the first apply.
-        const rotated = await advanceRotationIfDue()
-        // Image, video and font all travel as serve URLs, never as bytes.
-        const config = await readConfig()
-        // First run: no theme-config.json has ever been written. The CLIENT
-        // owns the first persist — it writes the browser half's full default
-        // set and re-reads once on this flag. The server used to write its own
-        // defaults here too, which made every fresh install do two full-config
-        // writes before the first paint finished.
-        const firstRun = !(await exists(configPath()))
-        // The three slot probes are independent — resolve them concurrently
-        // instead of paying three sequential stat/read round-trips. (The locals
-        // cannot reuse the probe function names `videoUrl`/`fontUrl`.)
-        const [wpServeUrl, wpKey, vidServeUrl, fntServeUrl, host] = await Promise.all([wallpaperServeUrl(), activeWallpaperKey(), videoUrl(), fontUrl(), hostInfo])
-        // `host` is the front door's verdict; the client picks a per-version
-        // adapter from it and lets the DOM arbitrate when the release is
-        // undetermined. See `host-compat/`.
-        return { ok: true, value: { config, wallpaperUrl: wpServeUrl, wallpaperKey: wpKey, videoUrl: vidServeUrl, fontUrl: fntServeUrl, rotated, firstRun, host } }
+      case 'peek':
+        return { ok: true, value: await themeSnapshot(doc, env, hostInfo, false, args.side) }
+      case 'selectTheme': {
+        if (!doc.policy) return { ok: true, value: false }
+        if (args.patch && typeof args.patch === 'object') {
+          const patch = args.patch
+          const saved = await changeLibrary(doc.id, latest => ({ ...latest, policy: normalizePolicy({ ...latest.policy, ...patch }) }))
+          if (!saved) return { ok: true, value: false }
+        }
+        return { ok: true, value: await themeSnapshot(await readLibrary(), env, hostInfo, false) }
+      }
+      case 'batchThemes': {
+        const { targets, patch } = args
+        if (!doc.policy || !Array.isArray(targets) || !targets.length || !targets.every(t => t === 'light' || t === 'dark')
+          || !patch || typeof patch !== 'object') return { ok: true, value: false }
+        return { ok: true, value: await changeLibrary(doc.id, latest => {
+          const themes = { ...latest.themes }
+          for (const side of ['light', 'dark'] as const) {
+            if (targets.includes(side)) themes[side] = applyBatchPatch(themes[side]!, patch as BatchPatch)
+          }
+          return { ...latest, themes }
+        }) }
       }
       case 'writeConfig':
-        return { ok: true, value: await writeConfig((payload as { config?: unknown } | null)?.config as ThemeConfig ?? {}) }
+        return { ok: true, value: await writeConfig(slot, (payload as { config?: unknown } | null)?.config as ThemeConfig ?? {}) }
       case 'setWallpaper':
-        return { ok: true, value: await writeWallpaper(((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
+        return { ok: true, value: await writeWallpaper(slot, ((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
       case 'setVideo':
-        return { ok: true, value: await writeVideo(((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
+        return { ok: true, value: await writeVideo(slot, ((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
       case 'setWallpaperUrl':
-        return { ok: true, value: await writeWallpaperFromUrl(((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
+        return { ok: true, value: await writeWallpaperFromUrl(slot, ((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
       case 'setVideoUrl':
-        return { ok: true, value: await writeVideoFromUrl(((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
+        return { ok: true, value: await writeVideoFromUrl(slot, ((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
       case 'rotationAdd':
-        return { ok: true, value: await handleRotationAdd(payload) }
+        return { ok: true, value: await handleRotationAdd(slot, payload) }
       case 'rotationRemove':
-        return { ok: true, value: await handleRotationRemove(payload) }
+        return { ok: true, value: await handleRotationRemove(slot, payload) }
       case 'rotationSet':
-        return { ok: true, value: await handleRotationSet(payload) }
+        return { ok: true, value: await handleRotationSet(slot, payload) }
       case 'rotationRestore':
-        return { ok: true, value: await handleRotationRestore(payload) }
+        return { ok: true, value: await handleRotationRestore(slot, payload) }
       case 'removeFont':
         return { ok: true, value: await removeFontFile() }
       default:
@@ -1774,6 +1863,42 @@ async function handleRpcMethod(
     }
   } catch (e) {
     return { ok: false, error: { code: 'dsh-any-background/internal', message: e instanceof Error ? e.message : String(e), details: {} } }
+  }
+}
+
+/** The only commit point is the config rename. Never call rotationRestore on
+ *  either live pool while parsing the other's media. */
+async function handleThemeUpload(req: any, res: any, slot: Slot, hostInfo: Promise<HostInfo>): Promise<void> {
+  if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+  const id = randomUUID().replaceAll('-', '')
+  const root = dshHomePath(DATA_DIR, `themes-${id}`)
+  let committed = false
+  try {
+    const staged = await stageImport(req, root, {
+      imageMax: WALLPAPER_UPLOAD_MAX, videoMax: VIDEO_UPLOAD_MAX, isImage: isImageBytes,
+      videoFile: videoFileName, normalize: normalizeConfig,
+    })
+    const font = await findFontFile()
+    for (const side of themeSides(staged.policy)) staged.themes[side]!.fontMime = font?.mime ?? null
+    const doc: Library = { version: 4, id, ...staged }
+    committed = await changeLibrary(slot.id, () => doc)
+    if (!committed) throw new Error('theme commit failed')
+    const query = new URL(req.url, 'http://localhost').searchParams
+    const env = { dark: query.get('dark') === 'true', minutes: Number(query.get('minutes')) }
+    const snapshot = await themeSnapshot(doc, env, hostInfo, false)
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(snapshot))
+    // Only our own previous generation, never the legacy data root or fonts.
+    if (isLibraryId(slot.id)) void rm(dshHomePath(DATA_DIR, `themes-${slot.id}`), { recursive: true, force: true }).catch(() => {})
+  } catch (e) {
+    const invalid = e instanceof ImportError || e instanceof SyntaxError
+    if (!invalid) console.error('dsh-any-background: theme import failed', e)
+    const limit = e instanceof ImportError ? e.limit : undefined
+    req.resume()
+    res.writeHead(limit ? 413 : invalid ? 400 : 500, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: false, error: limit ? 'too large' : 'import failed', limit }))
+  } finally {
+    if (!committed) await rm(root, { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -1812,12 +1937,15 @@ async function sweepDataDir(): Promise<void> {
     for (const c of corrupts.slice(KEEP_CORRUPT_ARCHIVES)) {
       await rm(dshHomePath(DATA_DIR, c.name), { force: true })
     }
-    if (await exists(rotationDir())) {
-      const referenced = new Set((await readConfig()).rotation.items.map(it => it.file))
+    const doc = await readLibrary()
+    for (const side of themeSides(doc.policy)) {
+      const slot = { id: doc.id, side }
+      if (!(await exists(rotationDir(slot)))) continue
+      const referenced = new Set(doc.themes[side]!.rotation.items.map(it => it.file))
       const now = Date.now()
-      for (const name of await readdir(rotationDir())) {
+      for (const name of await readdir(rotationDir(slot))) {
         if (referenced.has(name)) continue
-        const p = dshHomePath(DATA_DIR, ROTATION_DIR, name)
+        const p = mediaPath(slot, ROTATION_DIR, name)
         try {
           if (now - (await stat(p)).mtimeMs < ORPHAN_GRACE_MS) continue
         } catch { continue }
@@ -1948,24 +2076,36 @@ export function apply(ctx: any): void {
       }
       void handler(req, res)
     }
+    // Capture a validated slot once per request, including long-running uploads
+    // and Range requests. An old tab must never write into a replacement pair.
+    const scoped = (handler: (req: any, res: any, slot: Slot) => Promise<void>) => async (req: any, res: any) => {
+      const token = new URL(req.url ?? '/', 'http://localhost').searchParams.get('scope')
+      const slot = identifySlot(await readLibrary(), token)
+      if (!slot) { req.resume(); res.writeHead(409); res.end('theme replaced'); return }
+      await handler(req, res, slot)
+    }
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: VIDEO_ROUTE, auth: 'anonymous', handler: serveVideo }),
+      () => webCtx.webServer.register({ kind: 'exact', path: THEME_UPLOAD_ROUTE, auth: 'required', handler: fenceUpload(scoped((req, res, slot) => handleThemeUpload(req, res, slot, hostInfo))) }),
+      'dsh-any-background: theme import route',
+    )
+    webCtx.effect(
+      () => webCtx.webServer.register({ kind: 'prefix', path: VIDEO_ROUTE, auth: 'anonymous', handler: scoped(serveVideo) }),
       'dsh-any-background: video route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: UPLOAD_ROUTE, auth: 'required', handler: fenceUpload(handleVideoUpload) }),
+      () => webCtx.webServer.register({ kind: 'exact', path: UPLOAD_ROUTE, auth: 'required', handler: fenceUpload(scoped(handleVideoUpload)) }),
       'dsh-any-background: upload route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: WALLPAPER_ROUTE, auth: 'anonymous', handler: serveWallpaper }),
+      () => webCtx.webServer.register({ kind: 'prefix', path: WALLPAPER_ROUTE, auth: 'anonymous', handler: scoped(serveWallpaper) }),
       'dsh-any-background: wallpaper route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: WALLPAPER_UPLOAD_ROUTE, auth: 'required', handler: fenceUpload(handleWallpaperUpload) }),
+      () => webCtx.webServer.register({ kind: 'exact', path: WALLPAPER_UPLOAD_ROUTE, auth: 'required', handler: fenceUpload(scoped(handleWallpaperUpload)) }),
       'dsh-any-background: wallpaper upload route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: ROTATION_FILE_ROUTE, auth: 'anonymous', handler: serveRotationFile }),
+      () => webCtx.webServer.register({ kind: 'prefix', path: ROTATION_FILE_ROUTE, auth: 'anonymous', handler: scoped(serveRotationFile) }),
       'dsh-any-background: rotation file route',
     )
     webCtx.effect(

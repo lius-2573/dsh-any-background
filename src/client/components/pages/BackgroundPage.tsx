@@ -1,25 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import type { ThemeSectionProps, ThemeStoreState, BackgroundType, GeneratedBgParams, BgMode } from '../../types'
+import type { ThemeSectionProps, ThemeStoreState, BackgroundType, GeneratedBgParams } from '../../types'
 import { cfg, rWop, rBl, rBgMode, rUrlRefresh, rememberBgState } from '../../state'
-import { saveConfig, setWallpaperFromUrl, uploadWallpaper, uploadRefusalText, WALLPAPER_SERVE_URL } from '../../rpc'
+import { saveConfig, setWallpaperFromUrl, uploadWallpaper, uploadRefusalText, WALLPAPER_SERVE_URL, mediaUrl } from '../../rpc'
 import { applyWp, setWpOpacity, setWpBlur, pauseGeneratedBg, resumeGeneratedBg } from '../../wallpaper'
 import { defaultParamsFor } from '../../utils/bg-generators'
 import { BgEditor } from '../BgEditor'
+import { BG_MODES } from '../BatchField'
 import { LiveSlider } from '../LiveSlider'
-import { LockIcon, CheckIcon, PhotoIcon, RefreshIcon, SparkleIcon, TrashIcon, UploadIcon, EditIcon, VideoIcon, LinkIcon, PlusIcon, XIcon, PlayIcon, PauseIcon } from '../icons'
+import { RotationPool } from '../RotationPool'
+import { LockIcon, CheckIcon, PhotoIcon, RefreshIcon, SparkleIcon, TrashIcon, UploadIcon, EditIcon, VideoIcon, LinkIcon, PlayIcon, PauseIcon } from '../icons'
 
 const SEG_W = 108
-const BG_MODES: Array<{ mode: BgMode; labelKey: string }> = [
-  { mode: 'fit', labelKey: 'bgModeFit' },
-  { mode: 'fill', labelKey: 'bgModeFill' },
-  { mode: 'stretch', labelKey: 'bgModeStretch' },
-  { mode: 'tile', labelKey: 'bgModeTile' },
-  { mode: 'center', labelKey: 'bgModeCenter' },
-]
 
-export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void }) {
-  const { t, setWpFromServer, setVideo, setWop, setBl, setBgType, setGeneratedBg, regenerateBg, setRegenerateOnReload, setRotation, addRotationItems, removeRotationItem, applyRotationItem, rotateNow, setVideoFromUrl, useStore } = p
+export function BackgroundPage({ p, notify, busy }: {
+  p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void; busy: boolean
+}) {
+  const { t, setWpFromServer, setVideo, setWop, setBl, setBgType, setGeneratedBg, regenerateBg, setRegenerateOnReload, setVideoFromUrl, useStore } = p
   // Field-level store subscriptions: dragging sliders / picking colors changes
   // only the color fields, and the background page has no reason to re-render
   // for those — full-state subscription re-renders this whole page (hero img,
@@ -31,27 +28,23 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
   const rotation = useStore((s: ThemeStoreState) => s.rotation)
 
   const fileRef = useRef<HTMLInputElement>(null)
-  const rotFileRef = useRef<HTMLInputElement>(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [spinTick, setSpinTick] = useState(0)
-  const [rotBusy, setRotBusy] = useState(false)
+  const [sourceTask, setSourceTask] = useState<'upload' | 'url' | 'pool' | null>(null)
   const [urlOpen, setUrlOpen] = useState(false)
   const [urlVal, setUrlVal] = useState('')
-  const [urlBusy, setUrlBusy] = useState(false)
   const [urlErr, setUrlErr] = useState<string | null>(null)
-  // Local mirror of cfg.urlRefresh so the 每日自动刷新 toggle re-renders; cfg is
-  // the persisted truth (same pattern as the bgMode mirror above).
+  // File uploads, URL downloads and pool activation share the wallpaper slot.
+  const sourceBusy = busy || sourceTask !== null
+  // Local mirror of cfg.urlRefresh so the 每日自动刷新 toggle re-renders.
   const [urlRefresh, setUrlRefreshLocal] = useState(rUrlRefresh())
-  // Layout mode is owned by cfg (persisted on click); local mirror only so
-  // the chip row re-renders on selection. It must re-derive from cfg whenever
-  // the store's bgRev moves: importTheme rewrites cfg.bgMode through
-  // adoptConfig without touching this local state, which would otherwise leave
-  // the chips — and the `mode === 'fit'` editor gate below — showing the
-  // abandoned layout mode.
-  const bgRev = useStore((s: ThemeStoreState) => s.bgRev)
-  const [mode, setModeState] = useState<BgMode>(rBgMode())
-  useEffect(() => { setModeState(rBgMode()) }, [bgRev])
+  // A pool override, another surface or a bulk edit can change the effective
+  // layout without changing the URL. Use the same source as the renderer.
+  useStore(s => s.bgRev)
+  useStore(s => s.metaRev)
+  const mode = rBgMode()
+  const overridden = backgroundType === 'image' && rotation.items.some(it => it.file === rotation.activeFile && it.bgMode)
 
   const isVideo = backgroundType === 'video'
   const isStatic = backgroundType === 'image' || isVideo
@@ -65,23 +58,22 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
   useEffect(() => { setPaused(false) }, [activeGenType, genPreset, generatedBg?.seed])
 
   const onFileSelect = async (f: File): Promise<void> => {
-    if (f.type.startsWith('video/')) {
-      // Hand the raw file over directly: it streams to disk over the
-      // binary upload route. A data-URL detour would inflate the bytes by a
-      // third (base64) and blow the RPC body limit on large clips. The clip
-      // plays from a local object URL straight away, so only a refusal of the
-      // background upload needs saying — silently it would just fail to persist
-      // and be gone after a reload.
-      const outcome = await setVideo(f, f.type)
-      if (!outcome.ok) notify(uploadRefusalText(outcome, t, 'videoUploadFail'), false)
-      return
+    if (sourceBusy) return
+    const owner = cfg
+    const video = f.type.startsWith('video/')
+    const failure = video ? 'videoUploadFail' : 'bgUploadFail'
+    setSourceTask('upload')
+    try {
+      // Stream original bytes. The video action also handles local playback.
+      const outcome = await (video ? setVideo(f, f.type) : uploadWallpaper(f))
+      if (owner !== cfg) return
+      if (!outcome.ok) notify(uploadRefusalText(outcome, t, failure), false)
+      else if (!video) setWpFromServer(mediaUrl(WALLPAPER_SERVE_URL), outcome.wallpaperKey)
+    } catch {
+      if (owner === cfg) notify(t(failure), false)
+    } finally {
+      if (owner === cfg) setSourceTask(null)
     }
-    // Stream the original bytes straight to disk (no base64 round-trip, no
-    // re-encoding), then point the wallpaper at the serve URL. The browser
-    // decodes it natively like any <img>.
-    const outcome = await uploadWallpaper(f)
-    if (outcome.ok) setWpFromServer(WALLPAPER_SERVE_URL, outcome.wallpaperKey)
-    else notify(uploadRefusalText(outcome, t, 'bgUploadFail'), false)
   }
 
   const onDrop = (e: React.DragEvent) => {
@@ -92,51 +84,43 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
   }
 
   const applyUrl = async () => {
+    if (sourceBusy) return
+    const owner = cfg
     const u = urlVal.trim()
     if (!/^https?:\/\//i.test(u)) { setUrlErr(t('bgUrlBadHttp')); return }
-    setUrlBusy(true)
+    setSourceTask('url')
     setUrlErr(null)
-    const r = await setWallpaperFromUrl(u)
-    if (r.ok) {
-      // The host already replaced the local wallpaper file; just switch the
-      // theme to image mode and point the display at the serve URL.
-      setWpFromServer(r.wallpaperUrl ?? null, r.wallpaperKey ?? null)
-      // Record the source so the 每日自动刷新 toggle has something to re-fetch
-      // (issue #35 ②). A static URL simply re-applies the same bytes.
-      cfg.urlRefresh = { ...rUrlRefresh(), url: u }
-      setUrlRefreshLocal(cfg.urlRefresh)
-      saveConfig()
+    try {
+      const r = await setWallpaperFromUrl(u)
+      if (owner !== cfg) return
+      if (r.ok) {
+        setWpFromServer(r.wallpaperUrl ?? null, r.wallpaperKey ?? null)
+        // Only the theme that started the download may own its daily refresh.
+        cfg.urlRefresh = { ...rUrlRefresh(), url: u }
+        setUrlRefreshLocal(cfg.urlRefresh)
+        saveConfig()
+      } else if (r.error === 'not an image') {
+        const ok = await setVideoFromUrl(u)
+        if (owner !== cfg) return
+        if (!ok) { setUrlErr(t('bgUrlVideoFail')); return }
+      } else {
+        setUrlErr(r.error === 'invalid url' || r.error === 'unsupported scheme'
+          ? t('bgUrlBadHttp')
+          : (r.error ?? t('bgUrlFail')))
+        return
+      }
       setUrlOpen(false)
       setUrlVal('')
-    } else if (r.error === 'not an image') {
-      // A video URL: stream it into the video slot through the server and
-      // play from the serve route.
-      const ok = await setVideoFromUrl(u)
-      if (ok) {
-        setUrlOpen(false)
-        setUrlVal('')
-      } else {
-        setUrlErr(t('bgUrlVideoFail'))
-      }
-    } else {
-      setUrlErr(r.error === 'invalid url' || r.error === 'unsupported scheme'
-        ? t('bgUrlBadHttp')
-        : (r.error ?? t('bgUrlFail')))
+    } catch {
+      if (owner === cfg) setUrlErr(t('bgUrlFail'))
+    } finally {
+      if (owner === cfg) setSourceTask(null)
     }
-    setUrlBusy(false)
   }
 
   const switchToStatic = () => {
     if (isStatic) return
     setBgType(isVideo || cfg.videoMime !== null ? 'video' : 'image')
-  }
-
-  const setMode = (m: BgMode) => {
-    if (m === mode) return
-    setModeState(m)
-    cfg.bgMode = m
-    applyWp()
-    saveConfig()
   }
 
   /** Remove the stored wallpaper and its URL-refresh source with it — a
@@ -147,17 +131,6 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
     cfg.urlRefresh = { enabled: false, url: '', last: null }
     setUrlRefreshLocal(cfg.urlRefresh)
     saveConfig()
-  }
-
-  // Issue #35 ①: click a pool thumbnail to apply THAT image now — until this
-  // the strip's only action was advancing (shuffle/order + 立即切换), which
-  // never lands on a chosen picture.
-  const pickItem = (i: number) => {
-    if (rotBusy || i === rotation.current) return
-    setRotBusy(true)
-    void applyRotationItem(i)
-      .then(ok => { notify(ok ? t('rotPicked') : t('rotPickFail'), ok) })
-      .finally(() => setRotBusy(false))
   }
 
   const setGenType = (type: Exclude<BackgroundType, 'image' | 'video'>) => {
@@ -218,7 +191,7 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
               ) : null}
               <div className="dab-hero-veil">
                 {isStatic && storeUrl ? (
-                  <button type="button" className="dab-btn" disabled={mode !== 'fit'}
+                  <button type="button" className="dab-btn" disabled={sourceBusy || mode !== 'fit'}
                     title={mode !== 'fit' ? t('bgEditLocked') : undefined}
                     onClick={() => setEditorOpen(true)}>
                     <EditIcon size={13} />{t('bgEdit')}
@@ -228,7 +201,7 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
                     <RefreshIcon size={13} />{t('bgRegenerate')}
                   </button>
                 ) : null}
-                <button type="button" className="dab-btn dab-btn-danger" onClick={removeWallpaper}>
+                <button type="button" className="dab-btn dab-btn-danger" disabled={sourceBusy} onClick={removeWallpaper}>
                   <TrashIcon size={13} />{t('bgRemove')}
                 </button>
               </div>
@@ -236,6 +209,7 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
           ) : (
             <button
               type="button"
+              disabled={sourceBusy}
               className={`dab-hero-empty${dragOver ? ' is-over' : ''}`}
               onClick={() => fileRef.current?.click()}
               onDragOver={e => { e.preventDefault(); setDragOver(true) }}
@@ -255,7 +229,7 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
           <button type="button" className={`dab-seg-item${!isGenerated ? ' is-active' : ''}`} onClick={switchToStatic}>
             <PhotoIcon size={14} />{t('bgSourceImage')}
           </button>
-          <button type="button" className={`dab-seg-item${isGenerated ? ' is-active' : ''}`}
+          <button type="button" className={`dab-seg-item${isGenerated ? ' is-active' : ''}`} disabled={sourceBusy}
             onClick={() => { if (!isGenerated) setBgType(generatedBg?.type ?? 'mesh') }}>
             <SparkleIcon size={14} />{t('bgSourceGenerated')}
           </button>
@@ -265,10 +239,11 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
       {/* Mode content */}
       {!isGenerated ? (
         <>
-      <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 3 } as CSSProperties}>
+        <fieldset className="dab-card dab-card-hover dab-rise dab-source" disabled={sourceBusy}
+          aria-label={t('bgSourceImage')} aria-busy={sourceBusy} style={{ '--d': 3 } as CSSProperties}>
           <div className="dab-chip-row">
             <button type="button" className="dab-btn dab-btn-primary" onClick={() => fileRef.current?.click()}>
-              <UploadIcon size={14} />{t('bgChoose')}
+              <UploadIcon size={14} />{t(sourceTask === 'upload' ? 'bgUrlApplying' : 'bgChoose')}
             </button>
             <button type="button" className="dab-btn dab-btn-soft" onClick={() => setUrlOpen(o => !o)}>
               <LinkIcon size={14} />{t('bgFromUrl')}
@@ -294,8 +269,8 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
                 onChange={e => setUrlVal(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void applyUrl() } }}
                 autoFocus />
-              <button type="button" className="dab-btn dab-btn-primary" disabled={urlBusy} onClick={() => void applyUrl()}>
-                {urlBusy ? t('bgUrlApplying') : t('bgUrlApply')}
+              <button type="button" className="dab-btn dab-btn-primary" onClick={() => void applyUrl()}>
+                {t(sourceTask === 'url' ? 'bgUrlApplying' : 'bgUrlApply')}
               </button>
               <button type="button" className="dab-btn" onClick={() => { setUrlOpen(false); setUrlVal(''); setUrlErr(null) }}>
                 {t('bgUrlCancel')}
@@ -310,13 +285,14 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
           <div style={{ marginTop: 16 }}>
             <div className="dab-swatch-title">{t('bgModeTitle')}</div>
             <div className="dab-chip-row">
-              {BG_MODES.map(m => (
-                <button key={m.mode} type="button" className={`dab-chip${mode === m.mode ? ' is-active' : ''}`}
-                  onClick={() => setMode(m.mode)}>
-                  {t(m.labelKey)}
+              {BG_MODES.map(([value, label]) => (
+                <button key={value} type="button" className={`dab-chip${mode === value ? ' is-active' : ''}`}
+                  aria-pressed={mode === value} onClick={() => { if (mode !== value) p.setBgMode(value) }}>
+                  {t(label)}
                 </button>
               ))}
             </div>
+            {rotation.items.length > 0 && <p className="dab-hint">{t(overridden ? 'bgModeOverride' : 'bgModeDefault')}</p>}
           </div>
           {/* Issue #35 ②: daily re-fetch of the applied URL wallpaper. The row
               only exists once a URL wallpaper has been applied — there is
@@ -341,67 +317,10 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
               <p className="dab-hint" style={{ marginTop: 6 }}>{t('urlRefreshHint')}</p>
             </div>
           ) : null}
-        </section>
+        </fieldset>
 
-        {/* Wallpaper rotation pool */}
-        <section className="dab-card dab-rise" style={{ '--d': 4 } as CSSProperties}>
-          <div className="dab-row-head">
-            <div className="dab-swatch-title" style={{ marginBottom: 0 }}>{t('rotTitle')}</div>
-            <button type="button" className={`dab-toggle${rotation.enabled ? ' is-on' : ''}`} role="switch" aria-checked={rotation.enabled}
-              onClick={() => setRotation({ enabled: !rotation.enabled })}>
-              <span className="dab-toggle-knob" />
-            </button>
-          </div>
-          <p className="dab-hint" style={{ marginTop: 8 }}>{t('rotHint')}</p>
-          <div className="dab-thumbstrip">
-            {rotation.items.map((it, i) => (
-              <div key={it.file}
-                className={`dab-thumb${rotation.enabled && i === rotation.current ? ' is-current' : ''}`}
-                role="button" tabIndex={0} title={t('rotPick')} aria-label={t('rotPick')}
-                onClick={() => pickItem(i)}
-                onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickItem(i) } }}>
-                {it.thumb ? <img src={it.thumb} alt="" draggable={false} /> : <PhotoIcon size={15} />}
-                <span className="dab-thumb-apply" aria-hidden="true">{t('rotPick')}</span>
-                <button type="button" className="dab-thumb-x" title={t('rotRemove')}
-                  disabled={rotBusy} onClick={e => { e.stopPropagation(); setRotBusy(true); void removeRotationItem(i).finally(() => setRotBusy(false)) }}>
-                  <XIcon size={10} />
-                </button>
-              </div>
-            ))}
-            <button type="button" className="dab-thumb dab-thumb-add" title={t('rotAdd')} disabled={rotBusy}
-              onClick={() => rotFileRef.current?.click()}>
-              <PlusIcon size={16} />
-            </button>
-          </div>
-          {rotation.items.length > 0 ? (
-            <div className="dab-chip-row" style={{ marginTop: 12 }}>
-              <button type="button" className={`dab-chip${rotation.mode === 'shuffle' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ mode: 'shuffle' })}>{t('rotShuffle')}</button>
-              <button type="button" className={`dab-chip${rotation.mode === 'order' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ mode: 'order' })}>{t('rotOrder')}</button>
-              <span className="dab-chip-sep" />
-              <button type="button" className={`dab-chip${rotation.interval === 'reload' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ interval: 'reload' })}>{t('rotReload')}</button>
-              <button type="button" className={`dab-chip${rotation.interval === 'hourly' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ interval: 'hourly' })}>{t('rotHourly')}</button>
-              <button type="button" className={`dab-chip${rotation.interval === 'daily' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ interval: 'daily' })}>{t('rotDaily')}</button>
-              <button type="button" className={`dab-chip${rotation.interval === 'weekly' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ interval: 'weekly' })}>{t('rotWeekly')}</button>
-              <button type="button" className="dab-btn" disabled={rotBusy}
-                onClick={() => { setRotBusy(true); void rotateNow().finally(() => setRotBusy(false)) }}>
-                <RefreshIcon size={13} />{t('rotNow')}
-              </button>
-            </div>
-          ) : null}
-          <input ref={rotFileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={e => {
-            const files = Array.from(e.target.files ?? [])
-            e.target.value = ''
-            if (files.length === 0) return
-            setRotBusy(true)
-            void addRotationItems(files).finally(() => setRotBusy(false))
-          }} />
-        </section>
+        <RotationPool p={p} rotation={rotation} image={backgroundType === 'image'} notify={notify}
+          busy={sourceBusy} setWorking={working => setSourceTask(working ? 'pool' : null)} />
         </>
       ) : (
         <section className="dab-card dab-rise" style={{ '--d': 3 } as CSSProperties}>
@@ -522,7 +441,7 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
       {/* Background editor modal (image/video + fit mode only). For videos
           the reference is the captured frame snapshot — same pixels as the
           playing video, so the committed framing maps 1:1 onto the layer. */}
-      {editorOpen && storeUrl && isStatic && mode === 'fit' ? (
+      {!sourceBusy && editorOpen && storeUrl && isStatic && mode === 'fit' ? (
         <BgEditor url={storeUrl} t={t} onClose={() => setEditorOpen(false)}
           onCommit={(z, x, y, iw, ih) => {
             const st = { zoom: z, x, y, iw, ih }

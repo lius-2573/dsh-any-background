@@ -19,6 +19,7 @@ import { mountUiCss, NAV_ITEM_H, NAV_GAP } from './ui.css'
 import { SunIcon, DropletIcon, LayersIcon, PhotoIcon, SlidersIcon, FontIcon, CheckIcon, AlertIcon } from './icons'
 import { ErrorBoundary } from './ErrorBoundary'
 import { Portal } from './Portal'
+import { PairBar, type RunTheme } from './ThemePair'
 import { ColorPage } from './pages/ColorPage'
 import { InterfacePage } from './pages/InterfacePage'
 import { FontPage } from './pages/FontPage'
@@ -30,19 +31,45 @@ export type ThemeSurface = 'settings' | 'sidebar'
 
 export function ThemeSection(props: ThemeSectionProps & { surface?: ThemeSurface }) {
   useInsertionEffect(mountUiCss, [])
-  const { t } = props
+  return <ErrorBoundary t={props.t}><ThemeShell {...props} /></ErrorBoundary>
+}
+
+function ThemeShell(props: ThemeSectionProps & { surface?: ThemeSurface }) {
+  const { t, useStore, themeError } = props
   const surface = props.surface ?? 'settings'
+  const pair = useStore(s => s.pair)
+  const busy = useStore(s => s.themeBusy)
+  const themeRev = useStore(s => s.themeRev)
   const [page, setPage] = useState(0)
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null)
   const toastTimer = useRef<number | undefined>(undefined)
+  const mounted = useRef(true)
 
-  useEffect(() => () => window.clearTimeout(toastTimer.current), [])
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false; window.clearTimeout(toastTimer.current) }
+  }, [])
 
   const notify = useCallback((msg: string, ok = true): void => {
+    if (!mounted.current) return
     setToast({ msg, ok })
     window.clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => setToast(null), 2600)
   }, [])
+
+  // The same busy signal reaches the settings page and every open sidebar.
+  // disabled gates native controls, inert also blocks canvas and drop targets.
+  // Set the DOM property directly for both React 18 and 19.
+  const lockShell = useCallback((node: HTMLFieldSetElement | null) => {
+    if (node) node.inert = busy
+  }, [busy])
+  const runTheme = useCallback<RunTheme>(async (action, failure, success) => {
+    let ok = false
+    try { ok = await action() } catch { /* use the same translated failure path */ }
+    if (!ok) notify(themeError?.() || t(failure), false)
+    else if (success) notify(t(success))
+    return ok
+  }, [notify, t, themeError])
 
   // Stable element identities: an inline notify + inline array rebuilds every
   // page element on each render, so a toast appearing (or any state tick)
@@ -50,17 +77,17 @@ export function ThemeSection(props: ThemeSectionProps & { surface?: ThemeSurface
   // sync effect fire mid-drag and yank the thumb back, so keep the elements
   // memoized on the few props that actually change them.
   const pages = useMemo(() => [
-    { label: t('pageColor'), Icon: DropletIcon, node: <ColorPage p={props} notify={notify} /> },
+    { label: t('pageColor'), Icon: DropletIcon, node: <ColorPage p={props} notify={notify} busy={busy} openMerge={pair ? undefined : () => setPage(4)} /> },
     { label: t('pageInterface'), Icon: LayersIcon, node: <InterfacePage p={props} /> },
     { label: t('pageFont'), Icon: FontIcon, node: <FontPage p={props} notify={notify} /> },
-    { label: t('pageBackground'), Icon: PhotoIcon, node: <BackgroundPage p={props} notify={notify} /> },
-    { label: t('pageProfile'), Icon: SlidersIcon, node: <ProfilePage p={props} notify={notify} /> },
-  ], [t, props, notify])
+    { label: t('pageBackground'), Icon: PhotoIcon, node: <BackgroundPage p={props} notify={notify} busy={busy} /> },
+    { label: t('pageProfile'), Icon: SlidersIcon, node: <ProfilePage p={props} notify={notify} pair={pair} run={runTheme} /> },
+  ], [t, props, notify, pair, busy, runTheme])
 
   return (
-    <ErrorBoundary t={t}>
-      <div className="dab-root" data-dab-surface={surface}>
-        <div className="dab-shell">
+    <>
+      <div className="dab-root" data-dab-surface={surface} aria-busy={busy}>
+        <fieldset className="dab-shell" ref={lockShell} disabled={busy} aria-label={t('nav')}>
           <nav className="dab-nav">
             {surface === 'sidebar' ? null : (
               <div className="dab-brand">
@@ -75,7 +102,7 @@ export function ThemeSection(props: ThemeSectionProps & { surface?: ThemeSurface
               <div className="dab-nav-ind" style={{ transform: `translateY(${page * (NAV_ITEM_H + NAV_GAP)}px)` }} />
               {pages.map((pg, i) => (
                 <button
-                  key={pg.label} type="button"
+                  key={pg.label} type="button" aria-current={i === page ? 'page' : undefined}
                   className={`dab-nav-item${i === page ? ' is-active' : ''}`}
                   onClick={() => setPage(i)}>
                   <pg.Icon size={16} />
@@ -85,13 +112,18 @@ export function ThemeSection(props: ThemeSectionProps & { surface?: ThemeSurface
             </div>
           </nav>
 
-          <div className="dab-page" key={page}>
-            {pages[page].node}
+          <div className="dab-pane">
+            {pair && <PairBar p={props} pair={pair} run={runTheme} />}
+            {/* Discard file inputs, drafts and editor portals bound to the old
+                config, not the current tab or its surrounding controls. */}
+            <div className="dab-page" key={`${page}:${themeRev}`}>
+              {pages[page].node}
+            </div>
           </div>
-        </div>
+        </fieldset>
       </div>
 
-      {toast ? (
+      {busy ? <Portal><div className="dab-toast" role="status">{t('themeBusy')}</div></Portal> : toast ? (
         <Portal>
           <div className="dab-toast" role="status">
             <span className={toast.ok ? 'dab-toast-ok' : 'dab-toast-err'}>
@@ -101,6 +133,6 @@ export function ThemeSection(props: ThemeSectionProps & { surface?: ThemeSurface
           </div>
         </Portal>
       ) : null}
-    </ErrorBoundary>
+    </>
   )
 }

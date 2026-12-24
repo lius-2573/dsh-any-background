@@ -74,7 +74,8 @@ for (const route of routes.values()) {
 }
 
 const server = createServer((req, res) => {
-  void prefix.handler(req, res, admittedPeer)
+  const route = routes.get(new URL(req.url, 'http://localhost').pathname) ?? prefix
+  void route.handler(req, res, admittedPeer)
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const { port } = server.address()
@@ -97,7 +98,7 @@ const onDisk = () => JSON.parse(readFileSync(configFile, 'utf8'))
 
 try {
   if (legacy || directAdmission) {
-    for (const route of [RPC_PATH, '/dsh-any-background/wallpaper/upload', '/dsh-any-background/video/upload', '/dsh-any-background/font/upload']) {
+    for (const route of [RPC_PATH, '/dsh-any-background/wallpaper/upload', '/dsh-any-background/video/upload', '/dsh-any-background/font/upload', '/dsh-any-background/theme/upload']) {
       const rejectedServer = createServer((req, res) => { void routes.get(route).handler(req, res) })
       await new Promise(resolve => rejectedServer.listen(0, '127.0.0.1', resolve))
       try {
@@ -121,6 +122,9 @@ try {
   assert.equal(first.config.captionInk, 'auto', 'default captionInk')
   assert.deepEqual(first.config.taskHighlight, { color: null, noticeColor: null, opacity: 0.32 }, 'default task highlight')
   assert.equal(first.config.protectThirdParty, true, 'default protectThirdParty')
+  assert.equal(first.pair, null)
+  assert.equal(first.scope, '')
+  assert.equal(first.config.rotation.activeFile, null)
   assert.deepEqual(first.config.bgStates, {}, 'default bgStates (no picture framed yet)')
   assert.equal(first.wallpaperKey, null, 'default read: no wallpaper content key')
 
@@ -316,6 +320,100 @@ try {
     await new Promise(resolve => uploadServer.close(resolve))
   }
 
+  // 6b. Stage two complete themes, including same-named media. A rejected
+  // second side must not change the current config or any active bytes.
+  const base = `http://127.0.0.1:${port}${RPC_PATH}`
+  const uploadThemes = (scope, header, parts) => {
+    const manifest = Buffer.from(JSON.stringify(header))
+    return fetch(`${base}/theme/upload?scope=${scope}&dark=true`, {
+      method: 'POST', headers: { 'X-Theme-Manifest-Size': String(manifest.length) }, body: Buffer.concat([manifest, ...parts]),
+    })
+  }
+  const png = Buffer.from(PNG_1PX.split(',')[1], 'base64')
+  const darkPng = Buffer.concat([png, Buffer.alloc(100_000)]) // split across chunks
+  const video = Buffer.from('000000186674797069736f6d00000200', 'hex')
+  const part = (image, hue) => ({
+    config: { color: [hue, 0.6, 0.45], bgMode: 'tile', videoMime: 'video/mp4',
+      rotation: { enabled: true, mode: 'order', interval: 'reload', current: 0, activeFile: 'same.png', items: [
+        { file: 'same.png', bgMode: 'center', excluded: true }, { file: 'two.png', bgMode: 'invalid', excluded: 'true' },
+      ] } },
+    imageBytes: image.length, videoBytes: video.length, poolBytes: [image.length, png.length],
+  })
+  const header = { policy: { mode: 'system', dayStart: 'xx:xx' }, themes: { light: part(png, 10), dark: part(darkPng, 200) } }
+  const bytes = [png, video, png, png, darkPng, video, darkPng, png]
+  const beforeImport = onDisk()
+  for (const body of [bytes.slice(0, -1), [...bytes, png], [...bytes.slice(0, -1), Buffer.alloc(png.length)]]) {
+    const bad = await uploadThemes('', header, body)
+    assert.equal(bad.status, 400, 'incomplete, extra or mislabeled asset rejected')
+    assert.deepEqual(onDisk(), beforeImport)
+  }
+  const unsafe = structuredClone(header)
+  unsafe.themes.dark.config.rotation.items[0].file = '../escape.png'
+  assert.equal((await uploadThemes('', unsafe, bytes)).status, 400)
+  const large = structuredClone(header)
+  large.themes.dark.imageBytes = 100 * 1024 * 1024 + 1
+  assert.equal((await (await uploadThemes('', large, [])).json()).limit, '100 MB')
+  const paired = await (await uploadThemes('', header, bytes)).json()
+  assert.equal(paired.pair?.active, 'dark', 'follow the requesting device')
+  assert.equal(paired.pair.dayStart, '07:00')
+  assert.equal(paired.rotated, false, 'import is not a reload')
+  const { scope } = paired
+  const light = await rpc('peek', { scope, side: 'light' })
+  assert.notEqual(light.wallpaperKey, paired.wallpaperKey)
+  assert.equal(light.config.rotation.activeFile, 'same.png')
+  assert.deepEqual(light.config.rotation.items, [
+    { file: 'same.png', thumb: '', bgMode: 'center', excluded: true }, { file: 'two.png', thumb: '' },
+  ])
+  const poolFile = async token => Buffer.from(await (await fetch(`${base}/rotation/file?scope=${token}&f=same.png`)).arrayBuffer())
+  assert.deepEqual(await poolFile(scope), darkPng)
+  assert.deepEqual(await poolFile(light.scope), png)
+  assert.equal((await fetch(`${base}/wallpaper?scope=../../bad`)).status, 409)
+  assert.deepEqual(Buffer.from(await (await fetch(new URL(paired.wallpaperUrl, base))).arrayBuffer()), darkPng)
+  const range = await fetch(new URL(paired.videoUrl, base), { headers: { Range: 'bytes=4-7' } })
+  assert.equal(range.status, 206)
+  assert.equal(await range.text(), 'ftyp')
+  const savedPair = onDisk()
+  assert.equal((await uploadThemes(scope, header, bytes.slice(0, -2))).status, 400)
+  assert.deepEqual(onDisk(), savedPair)
+  assert.deepEqual(await poolFile(scope), darkPng, 'failed re-import preserves both pools')
+  const manual = await rpc('selectTheme', { scope, patch: { mode: 'light' }, env: { dark: true } })
+  assert.equal(manual.scope, light.scope)
+  assert.equal(manual.config.color[0], 10)
+  assert.equal(manual.config.rotation.current, 0)
+  const boot = await rpc('read', { env: { dark: true } })
+  assert.equal(boot.pair.active, 'light', 'manual selection persists over dark OS preference')
+  assert.equal(boot.config.rotation.activeFile, 'two.png', 'reload advances only the selected side, skipping exclusions')
+  assert.equal(onDisk().themes.dark.rotation.activeFile, 'same.png')
+  assert.equal(await rpc('batchThemes', { scope, targets: ['light', 'dark'], patch: { bgMode: 'fill', mode: 'order', interval: 'weekly', enabled: false } }), true)
+  assert.equal(await rpc('batchThemes', { scope, targets: ['light'], patch: { bgMode: 'stretch', enabled: 'invalid', items: [] } }), true)
+  assert.equal(onDisk().themes.dark.bgMode, 'fill')
+  assert.equal(onDisk().themes.light.bgMode, 'stretch')
+  for (const config of Object.values(onDisk().themes)) {
+    assert.equal(config.rotation.interval, 'weekly')
+    assert.equal(config.rotation.enabled, false)
+    assert.equal(config.rotation.items[0].bgMode, 'center')
+    assert.equal(config.rotation.items[0].excluded, true)
+  }
+  await rpc('rotationSet', { scope, index: 0 })
+  assert.equal(onDisk().themes.dark.rotation.activeFile, 'same.png', 'excluded images are manually selectable')
+  const uploaded = await fetch(`${base}/wallpaper/upload?scope=${scope}`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: png })
+  assert.equal(uploaded.status, 200)
+  assert.equal(onDisk().themes.dark.rotation.activeFile, null, 'a non-pool upload clears the binding')
+  const timed = await rpc('selectTheme', { scope, patch: { mode: 'time', dayStart: '22:00', nightStart: '06:00' }, env: { minutes: 720 } })
+  assert.equal(timed.pair.active, 'dark')
+  assert.equal((await rpc('read', { env: { minutes: 0 } })).pair.active, 'light')
+  await Promise.all([light.scope, scope].map((token, i) => rpc('writeConfig', { scope: token, config: { blur: i + 5, rotation: { activeFile: 'missing.png' } } })))
+  assert.equal(onDisk().themes.light.blur, 5)
+  assert.equal(onDisk().themes.dark.blur, 6)
+  assert.equal(onDisk().themes.dark.rotation.activeFile, null)
+  const solo = await (await uploadThemes(scope, { policy: null, themes: { single: { config: { color: [1, 0, 0] }, imageBytes: 0, videoBytes: 0, poolBytes: [] } } }, [])).json()
+  assert.equal(solo.pair, null, 'single imports leave pair mode')
+  assert.equal((await uploadThemes(scope, header, bytes)).status, 409, 'stale generation cannot overwrite newer import')
+  if (process.argv.includes('--browser')) {
+    const { checkThemeUi } = await import('./theme-browser-check.mjs')
+    await checkThemeUi({ origin: `http://127.0.0.1:${port}`, onDisk })
+  }
+
   // 7. The sanitizer must not call any of these keys unknown — that warning is
   //    exactly what the bug report captured.
   const drift = warnings.filter(w => w.includes('ignoring unknown config field'))
@@ -390,7 +488,7 @@ try {
   )
 
   if (!legacy) assert.equal(admissionCalls > 0, directAdmission, 'direct admission only runs without a WebServer peer')
-  originalWarn(`smoke: PASS (${legacy ? 'requestRejection' : directAdmission ? 'connection.admit' : 'WebServer admitted peer'}) — settings, profiles, rotation pool, uploads, version gate`)
+  originalWarn(`smoke: PASS (${legacy ? 'requestRejection' : directAdmission ? 'connection.admit' : 'WebServer admitted peer'}) — settings, profiles, paired imports, rollback, batch edits, rotation, uploads, version gate`)
 } finally {
   console.warn = originalWarn
   await new Promise(resolve => server.close(resolve))

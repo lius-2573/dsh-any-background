@@ -8,14 +8,15 @@
 import { defineStore } from './runtime'
 import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance } from './types'
 import { NS, zh, en } from './i18n'
-import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, adoptBgStateFor, seedBgStateFor, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rUrlRefresh, rSchedule, rScheme, rColorScheme, rSchemeOverride, currentAppearance, applyAppearance } from './state'
-import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, loadPersisted, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, removeFont as rpcRemoveFont, rotationAdd, rotationRemove, rotationActivate, rotationRestore, rotationFileUrl, setVideoFromUrl as rpcSetVideoFromUrl, setWallpaperFromUrl } from './rpc'
-import type { RotationPoolEntry } from './rpc'
+import { cfg, pair, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, adoptBgStateFor, seedBgStateFor, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rUrlRefresh, rSchedule, rScheme, rColorScheme, rSchemeOverride, currentAppearance, applyAppearance } from './state'
+import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, adoptStoredTheme, fetchTheme, mediaUrl, rpcCall, themeEnvironment, type StoredTheme, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, removeFont as rpcRemoveFont, rotationAdd, rotationRemove, rotationActivate, setVideoFromUrl as rpcSetVideoFromUrl, setWallpaperFromUrl } from './rpc'
+import { downloadThemes, importThemes, ThemeSizeError } from './theme-files'
+import { resolveVariant, type PairPolicy, type PairState } from '../shared/themes'
 import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyStrokes, applyFontFace, watchParts, watchThemeResets, regenerateGeneratedBg, setBackgroundType, updateGeneratedBg, applyThemeColor, onGeneratedSnapshot, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS } from './wallpaper'
 import { mountStaticStyles } from './host-compat/styles'
 import { genTokens, hslToHsv, hsvToHsl, extractWallpaperColor } from './utils/color'
 import { captureVideoSnapshot } from './utils/video'
-import { readImgAsync, makeThumb, blobToDataUrl } from './utils/image'
+import { readImgAsync, makeThumb } from './utils/image'
 import { ThemeSection } from './components/ThemeSection'
 import { registerThemeSidebarTab } from './sidebar/tab'
 import { registerNativeSidebarTab } from './sidebar/native-tab'
@@ -23,7 +24,7 @@ import { SunIcon } from './components/icons'
 import { startBetterSidebarWatch } from './env'
 import { startThirdPartyWatch } from './third-party'
 import { startHeaderPopoverTagging } from './header-tag'
-import { rotationDue as sharedRotationDue, pickNextRotationIndex as sharedPickNext, rotationAdvancesLive as sharedRotationAdvancesLive } from '../shared/rotation'
+import { rotationDue as sharedRotationDue, pickNextRotationIndex as sharedPickNext, rotationAdvancesLive as sharedRotationAdvancesLive, applyBatchPatch, patchItems } from '../shared/rotation'
 import { normalizeTaskHighlight } from '../shared/task-highlight'
 import { applyTaskHighlight } from './task-highlight'
 
@@ -148,6 +149,11 @@ export function apply(ctx: Ctx): void {
   let rev = 0
   let colorRev = 0
   let bgRev = 0
+  let themeRev = 0
+  let themeBusy = true
+  let themeError: string | null = null
+  let disposed = false
+  ctx.effect(() => () => { disposed = true }, 'dsh-any-background: theme lifecycle')
   const colorTimerRef: { current: number | null } = { current: null }
   const storeSpec = defineStore === null ? null : defineStore({
     init: () => ({
@@ -165,8 +171,14 @@ export function apply(ctx: Ctx): void {
       schemeOverride: 'auto' as SchemeOverride,
       activeProfile: null as string | null,
       metaRev: -1,
+      pair: null as PairState | null,
+      themeRev: 0,
+      themeBusy: true,
     }),
     actions: {
+      syncTheme: (d: any, selection: PairState | null, busy: boolean, r: number) => {
+        d.pair = selection; d.themeBusy = busy; d.themeRev = r
+      },
       syncBg: (d: any, url: string | null, r: number, bgType?: BackgroundType, genBg?: GeneratedBgParams | null, bgr?: number, reload?: boolean) => {
         if (r > d.rev) { d.url = url; d.rev = r }
         if (bgr !== undefined && bgr > d.bgRev) { d.backgroundType = bgType!; d.generatedBg = genBg ?? null; d.bgRev = bgr }
@@ -207,6 +219,7 @@ export function apply(ctx: Ctx): void {
   // been, and it must not render boot-time defaults for profiles/rotation.
   let bound: BoundActions | null = null
   if (storeInstance !== null) bound = storeInstance.actions as BoundActions
+  const syncTheme = () => bound?.syncTheme(pair, themeBusy, themeRev)
   const syncBg = () => {
     rev++; bgRev++
     bound?.syncBg(rWp(), rev, cfg.backgroundType, cfg.generatedBg, bgRev, cfg.regenerateOnReload)
@@ -224,7 +237,7 @@ export function apply(ctx: Ctx): void {
   const captureAndApplyVideo = (url: string | null): void => {
     if (url === null) return
     void captureVideoSnapshot(url).then(snap => {
-      if (rWpVideo() !== url) return
+      if (disposed || rWpVideo() !== url || cfg.backgroundType !== 'video') return
       setWpVideoSnapshot(snap)
       applyThemeColor()
       syncBg()
@@ -238,10 +251,7 @@ export function apply(ctx: Ctx): void {
     bound?.syncMeta(rProfiles(), rRotation(), rSchedule(), rSchemeOverride(), cfg.activeProfile, metaRev)
   }
 
-  /** Apply an appearance snapshot (profile or built-in preset) to the whole
-   *  interface: re-register the skin, re-emit tokens, persist. */
-  const applyAppearanceLive = (ap: ProfileAppearance): void => {
-    applyAppearance(ap)
+  const refreshPalette = (): void => {
     if (rHasColor()) {
       const [h, s, l] = rColor()
       registerCustom(h, s, l)
@@ -255,6 +265,11 @@ export function apply(ctx: Ctx): void {
       const fallback = snap.themes.find(t => t.id !== CUSTOM_ID)
       if (fallback !== undefined && snap.preference === CUSTOM_ID) ctx.theme.setTheme(fallback.id)
     }
+  }
+
+  const applyAppearanceLive = (ap: ProfileAppearance): void => {
+    applyAppearance(ap)
+    refreshPalette()
     applyWp()
   }
 
@@ -276,7 +291,7 @@ export function apply(ctx: Ctx): void {
     const hsl = await extractWallpaperColor(dataUrl, rBgState())
     // The wallpaper may have been swapped while the image was decoding; a stale
     // pick must not overwrite the new picture's color.
-    if (!hsl || rWp() !== dataUrl) return
+    if (disposed || !hsl || rWp() !== dataUrl) return
     cfg.color = hsl
     registerCustom(hsl[0], hsl[1], hsl[2])
     colorRev++
@@ -288,9 +303,12 @@ export function apply(ctx: Ctx): void {
    *  path, then re-extracts the theme color from the new picture so the
    *  palette follows the rotation. */
   const applyRotationIndex = async (idx: number, auto: boolean): Promise<boolean> => {
+    const owner = cfg
     const rot = rRotation()
     if (idx < 0 || idx >= rot.items.length) return false
+    if (!await flushSave() || disposed || owner !== cfg) return false
     const r = await rotationActivate(idx)
+    if (disposed || owner !== cfg) return false
     if (!r.ok || !r.wallpaperUrl) {
       console.warn('dsh-any-background: rotation activate failed', r.error)
       return false
@@ -305,12 +323,13 @@ export function apply(ctx: Ctx): void {
     // by content, so A → B → A gets A's framing back even though every pool item
     // shares one serve URL. No key = fresh picture = default frame (old behaviour).
     adoptBgStateFor(r.wallpaperKey ?? null)
-    cfg.rotation = { ...rot, current: idx, lastRotate: auto || rot.lastRotate === null ? new Date().toISOString() : rot.lastRotate }
+    cfg.rotation = { ...rRotation(), current: idx, activeFile: rot.items[idx].file, lastRotate: auto || rot.lastRotate === null ? new Date().toISOString() : rot.lastRotate }
     // The picture just switched, so any saved pick describes the old wallpaper:
     // extract once from the new one to re-adapt (placement state matches the
     // previous image, so a size mismatch makes the extractor fall back to the
     // whole picture — the desired behavior for a fresh wallpaper).
     if (cfg.backgroundType === 'image') await adoptWallpaperColor(rWp()!)
+    if (disposed || owner !== cfg) return false
     applyThemeColor()
     syncBg()
     saveConfig()
@@ -337,9 +356,11 @@ export function apply(ctx: Ctx): void {
   // the host's `setWallpaperUrl` RPC — the browser cannot cross-origin fetch
   // an arbitrary wallpaper host, the node half has no such fence.
   const refreshUrlWallpaper = async (): Promise<boolean> => {
+    const owner = cfg
     const ur = cfg.urlRefresh
     if (!ur.enabled || ur.url === '') return false
     const r = await setWallpaperFromUrl(ur.url)
+    if (disposed || owner !== cfg) return false
     if (!r.ok) {
       console.warn('dsh-any-background: url wallpaper refresh failed', r.error)
       return false
@@ -348,10 +369,12 @@ export function apply(ctx: Ctx): void {
     // chain yet), then re-extract the theme color — the picture changed.
     cfg.backgroundType = 'image'
     setBgDark(null)
+    cfg.rotation = { ...rRotation(), activeFile: null }
     setWpImageUrl(r.wallpaperUrl ?? null)
     setWpUrl(rWpImage())
     adoptBgStateFor(r.wallpaperKey ?? null)
     await adoptWallpaperColor(rWp()!)
+    if (disposed || owner !== cfg) return false
     applyThemeColor()
     syncBg()
     return true
@@ -370,31 +393,24 @@ export function apply(ctx: Ctx): void {
     if (rWpImage() === null) return
     const last = ur.last !== null ? new Date(ur.last) : null
     if (last !== null && !isNaN(last.getTime()) && last.toDateString() === new Date().toDateString()) return
+    const owner = cfg
     const ok = await refreshUrlWallpaper()
+    if (disposed || owner !== cfg) return
     cfg.urlRefresh = { ...rUrlRefresh(), last: new Date().toISOString() }
     persistConfig()
     if (ok) syncMetaNow()
   }
 
-  // ── Day/night profile schedule ───────────────────────────────────────────────
-  const parseHHMM = (s: string): number => {
-    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(s)
-    return m === null ? -1 : Number(m[1]) * 60 + Number(m[2])
-  }
-
-  const isNightNow = (sc: ScheduleConfig): boolean => {
-    const now = new Date()
-    const cur = now.getHours() * 60 + now.getMinutes()
-    const day = parseHHMM(sc.dayStart)
-    const night = parseHHMM(sc.nightStart)
-    if (day < 0 || night < 0) return false
-    // Normal window (day 07:00 → night 19:00): night wraps midnight.
-    if (day <= night) return cur >= night || cur < day
-    // Overnight window (e.g. day 22:00 → night 06:00): night is the middle span.
-    return cur >= night && cur < day
-  }
-
+  // ── Theme selection and legacy day/night appearance profiles ────────────────
+  let pendingTick = false
   const scheduleTick = (): void => {
+    if (disposed) return
+    if (themeBusy) { pendingTick = true; return }
+    const env = themeEnvironment()
+    if (pair && resolveVariant(pair, env) !== pair.active) {
+      void switchPair()
+      return
+    }
     // Rotation re-checks on every tick, not only on reload: an 'hourly'
     // cadence now actually advances while the page stays open. Time-based
     // cadences only — 'reload' advances exactly once per read (the server
@@ -404,38 +420,32 @@ export function apply(ctx: Ctx): void {
     // URL wallpaper daily refresh rides the same tick; parked when rotation
     // owns the slot (see maybeRefreshUrlWallpaper's guards).
     void maybeRefreshUrlWallpaper()
+    // A pair replaces, rather than stacks with, imported profile schedules.
+    if (pair) return
     const sc = rSchedule()
     if (!sc.enabled) return
-    // Both steps are optional: `matchMedia?.(…)` alone still throws on the
-    // `.matches` read, and this runs inside the boot restore chain and the 30 s
-    // schedule timer — a throw here would abort the whole restore (font, skin,
-    // wallpaper) and then repeat every tick.
-    const night = sc.mode === 'system'
-      ? (window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? false)
-      : isNightNow(sc)
+    const night = resolveVariant(sc, env) === 'dark'
     const want = night ? sc.nightProfile : sc.dayProfile
     if (!want || want === cfg.activeProfile) return
     applyProfileById(want)
   }
 
-  // 4. Wallpaper.
-  applyWp(); syncBg()
-  // The AppFrame mounts after this apply; watch for it so persisted per-part
-  // blurs land as soon as the shell renders.
-  watchParts()
-  // Load the file-backed theme and re-apply once it lands (defaults are already
-  // applied above; the deferred restore below re-asserts too). The server
-  // advances a due rotation inside the read itself, so the restored wallpaper
-  // is already the new pick and paints from the first apply — no old→new flash.
-  void loadPersisted().then(async ({ rotated: serverRotated, firstRun, wallpaperKey }) => {
-    if (firstRun) {
+  /** Whole-theme swaps update all three store faces and both media bindings.
+   *  Only a real boot may advance a reload pool or randomize generated seeds. */
+  const restoreTheme = async (snapshot: StoredTheme, boot = false): Promise<boolean> => {
+    if (disposed) return false
+    if (colorTimerRef.current !== null) window.clearTimeout(colorTimerRef.current)
+    colorTimerRef.current = null
+    adoptStoredTheme(snapshot)
+    const { rotated: serverRotated, firstRun, wallpaperKey } = snapshot
+    if (boot && firstRun) {
       // Nothing was ever persisted on this machine (no theme-config.json).
       // Write the browser half's full default set straight away and re-read it
       // back once, so the restored appearance genuinely comes from disk rather
       // than from in-memory defaults that exist on no reboot.
       persistConfig()
-      await loadPersisted()
-      applyWp()
+      if (await flushSave()) adoptStoredTheme(await fetchTheme('peek'))
+      if (disposed) return false
     }
     // Restore the framing of the picture the server actually restored (issue #42;
     // on a boot after a due rotation this is the NEW pick, so the old config's
@@ -445,15 +455,13 @@ export function apply(ctx: Ctx): void {
     // framing reset.
     if (!serverRotated) seedBgStateFor(wallpaperKey)
     adoptBgStateFor(wallpaperKey)
+    themeRev++
     syncMetaNow()
     // The stored custom font (if any) applies immediately; fontEnabled gates
     // the token override without touching the file.
     applyFontFace(fontServeUrl, cfg.fontEnabled, cfg.fontMime)
     // Re-register the skin with the restored color so UI and theme never diverge.
-    if (rHasColor()) {
-      const [h, s, l] = rColor()
-      registerCustom(h, s, l)
-    }
+    refreshPalette()
     if (serverRotated) {
       // The wallpaper was swapped server-side while the theme color still
       // describes the previous picture: re-extract once so the palette
@@ -465,14 +473,15 @@ export function apply(ctx: Ctx): void {
         await adoptWallpaperColor(rWp()!)
         saveConfig()
       }
-    } else {
+    } else if (boot) {
       // Fallback client-side advance (server flag missing / older half), still
       // before the branch restore so the fresh wallpaper is what gets applied.
       await maybeRotate()
     }
     // A due URL-wallpaper refresh re-runs the boot chain's color adoption —
     // the rotation path above already re-applies when IT advanced.
-    await maybeRefreshUrlWallpaper()
+    if (boot) await maybeRefreshUrlWallpaper()
+    if (disposed) return false
     // Regenerate on reload if enabled, else reconstruct from saved params.
     if (cfg.backgroundType === 'video') {
       const v = rWpVideo()
@@ -487,21 +496,55 @@ export function apply(ctx: Ctx): void {
         applyThemeColor()
       }
     } else if (cfg.backgroundType !== 'image') {
-      if (cfg.regenerateOnReload) {
+      if (boot && cfg.regenerateOnReload) {
         regenerateGeneratedBg()
       } else if (cfg.generatedBg) {
         updateGeneratedBg(cfg.generatedBg)
       }
-      // Persist the normalized config so the seed and flag land on disk.
-      persistConfig()
+      applyWp()
+      if (boot && cfg.regenerateOnReload) persistConfig()
     } else {
       // Saved pick wins; otherwise extract from the uploaded wallpaper.
       applyThemeColor()
     }
     syncBg()
-    scheduleTick()
-    if (rHasColor()) { colorRev++; bound?.syncColor(hslToHsv(...rColor()), colorRev) }
+    bound?.syncColor(hslToHsv(...rColor()), ++colorRev)
+    return true
+  }
+
+  const finishTheme = () => {
+    if (disposed) return
+    themeBusy = false
+    syncTheme()
+    if (pendingTick) { pendingTick = false; scheduleTick() }
+  }
+  const themeAction = async (run: () => Promise<boolean>): Promise<boolean> => {
+    if (disposed || themeBusy) return false
+    themeBusy = true
+    themeError = null
+    syncTheme()
+    try {
+      if (!await flushSave() || disposed) return false
+      return await run()
+    } catch (e) {
+      if (e instanceof ThemeSizeError) {
+        const t = ctx.locale.bind(NS)
+        themeError = e.message === 'pool' ? t('rotLimit') : t('uploadTooLarge').replace('{limit}', e.message)
+      }
+      console.warn('dsh-any-background: theme operation failed', e)
+      return false
+    } finally { finishTheme() }
+  }
+  const replaceThemes = (first: File, second?: File) => themeAction(async () => restoreTheme(await importThemes(first, second)))
+  const switchPair = (patch?: Partial<PairPolicy>) => themeAction(async () => {
+    if (!pair) return false
+    return restoreTheme(await fetchTheme('selectTheme', { patch }))
   })
+
+  // 4. Wallpaper. The server resolves the side before any boot advancement.
+  applyWp(); syncBg(); watchParts()
+  void fetchTheme('read').then(d => restoreTheme(d, true)).then(() => { pendingTick = true })
+    .catch(e => console.warn('dsh-any-background: failed to restore theme', e)).finally(finishTheme)
   // Schedule cadence: check every 30s (covers fixed-clock switches) and react
   // immediately when the OS scheme flips in 'system' mode.
   const schemeMq = window.matchMedia?.('(prefers-color-scheme: dark)')
@@ -573,6 +616,7 @@ export function apply(ctx: Ctx): void {
     // store's boot-time defaults.
     syncBg()
     syncMetaNow()
+    syncTheme()
     // Play a picked/imported video instantly from a local object URL while its
     // raw bytes stream to disk in the background — no upload + first-buffer
     // wait after import. The serve URL takes over on the next reload. The
@@ -580,6 +624,7 @@ export function apply(ctx: Ctx): void {
     // that streams to disk but is refused (oversized) still plays locally and
     // would otherwise look saved.
     const playVideoFromBlob = (blob: Blob, mime: string | null): Promise<UploadOutcome> => {
+      const owner = cfg
       const localUrl = URL.createObjectURL(blob)
       cfg.backgroundType = 'video'
       setWpUrl(null)
@@ -589,7 +634,7 @@ export function apply(ctx: Ctx): void {
       syncBg()
       captureAndApplyVideo(rWpVideo())
       return uploadVideo(blob, mime ?? blob.type ?? 'video/mp4').then(outcome => {
-        if (outcome.ok) persistConfig()
+        if (outcome.ok && owner === cfg && !disposed) persistConfig()
         return outcome
       })
     }
@@ -632,6 +677,7 @@ export function apply(ctx: Ctx): void {
       setColor: (nh: number, ns: number, nl: number) => {
         const [sh, ss, sl] = hsvToHsl(nh, ns, nl)
         cfg.color = [sh, ss, sl]
+        saveConfig()
         // Preview UI stays synchronous for instant feedback; the expensive work
         // (theme registration + token writes + persist) is debounced by 80ms.
         if (colorTimerRef.current !== null) window.clearTimeout(colorTimerRef.current)
@@ -639,7 +685,6 @@ export function apply(ctx: Ctx): void {
           colorTimerRef.current = null
           registerCustom(sh, ss, sl)
           applyWp()
-          saveConfig()
         }, 80)
         // Keep the canonical color in the store so programmatic changes and
         // remounts share one source.
@@ -652,6 +697,7 @@ export function apply(ctx: Ctx): void {
       // stored image and video.
       setWpFromServer: (u: string | null, wallpaperKey: string | null = null) => {
         cfg.backgroundType = 'image'
+        cfg.rotation = { ...rRotation(), activeFile: null }
         // Retain the upload in its own slot so type switches never lose it.
         // The generated-background brightness verdict stops applying here.
         setBgDark(null)
@@ -669,6 +715,8 @@ export function apply(ctx: Ctx): void {
         }
         applyThemeColor()
         syncBg()
+        syncMetaNow()
+        saveConfig()
       },
       setVideo: async (u: Blob | string | null, mime: string | null): Promise<UploadOutcome> => {
         setBgDark(null)
@@ -689,8 +737,10 @@ export function apply(ctx: Ctx): void {
           return playVideoFromBlob(u, mime)
         }
         // Legacy data-URL string path: persist, then play from the serve URL.
+        const owner = cfg
         const ok = await persistVideo(u)
-        const live = ok ? VIDEO_SERVE_URL : u
+        if (owner !== cfg || disposed) return { ok: false }
+        const live = ok ? mediaUrl(VIDEO_SERVE_URL) : u
         cfg.backgroundType = 'video'
         setWpUrl(null)
         cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
@@ -735,11 +785,13 @@ export function apply(ctx: Ctx): void {
       // persisted slot. A rejected upload rolls the preview back to whatever
       // was stored before (nothing, on a first failure).
       setFont: async (file: File): Promise<UploadOutcome> => {
+        const owner = cfg
         releaseFontPreview(0)
         const localUrl = URL.createObjectURL(file)
         fontPreviewUrl = localUrl
         applyFontFace(localUrl, true, fontMimeFromName(file.name))
         const outcome = await uploadFont(file)
+        if (disposed || owner !== cfg) { releaseFontPreview(0); return outcome }
         if (!outcome.ok || outcome.mime === undefined) {
           applyStoredFont()
           releaseFontPreview(4000)
@@ -777,7 +829,7 @@ export function apply(ctx: Ctx): void {
         // placement state (rWp already returns the snapshot there).
         const st = cfg.backgroundType === 'video' ? rVideoBgState() : rBgState()
         const hsl = await extractWallpaperColor(url, st)
-        if (!hsl) return false
+        if (disposed || !hsl || rWp() !== url) return false
         cfg.color = hsl
         registerCustom(hsl[0], hsl[1], hsl[2])
         applyWp()
@@ -787,184 +839,39 @@ export function apply(ctx: Ctx): void {
         bound?.syncColor(hsv, colorRev)
         return true
       },
-      // Download the whole theme as dsh-any-theme.json: the config plus the
-      // wallpaper data URL only when it is an uploaded image, and the video
-      // bytes copied in as a data URL when a video background is active.
-      // Generated backgrounds are reconstructed from the saved params on
-      // import, so their exports stay small.
-      exportTheme: async () => {
-        let videoPayload: string | null = null
-        if (cfg.backgroundType === 'video') {
-          const vurl = rWpVideo()
-          if (vurl) {
-            try {
-              const blob = await fetch(vurl).then(r => r.blob())
-              videoPayload = await blobToDataUrl(blob)
-              // The serve route may report a generic Content-Type; pin the
-              // recorded MIME so the import detector sees data:video/….
-              if (videoPayload && !/^data:video\//.test(videoPayload)) {
-                videoPayload = videoPayload.replace(/^data:[^;,]*/, `data:${cfg.videoMime ?? 'video/mp4'}`)
-              }
-            } catch {
-              videoPayload = null
-            }
-          }
+      themeError: () => themeError,
+      exportTheme: single => themeAction(async () => { await downloadThemes(single); return true }),
+      importTheme: file => replaceThemes(file),
+      mergeThemes: (light, dark) => replaceThemes(light, dark),
+      setPairMode: patch => switchPair(patch),
+      applyBatch: (targets, patch) => themeAction(async () => {
+        if (!pair || await rpcCall('batchThemes', { targets, patch }) !== true) return false
+        if (targets.includes(pair.active)) {
+          const wasEnabled = cfg.rotation.enabled
+          const next = applyBatchPatch(cfg, patch)
+          cfg.bgMode = next.bgMode
+          cfg.rotation = next.rotation
+          applyWp(); syncBg(); syncMetaNow()
+          if (!wasEnabled && patch.enabled === true) await maybeRotate()
         }
-        // The wallpaper is displayed through the serve URL; exports embed the
-        // bytes (fetched from that URL) so the file is portable.
-        let wallpaperPayload: string | null = null
-        if (cfg.backgroundType === 'image') {
-          const wurl = rWp()
-          if (wurl) {
-            if (wurl.startsWith('data:')) {
-              wallpaperPayload = wurl
-            } else {
-              try {
-                const blob = await fetch(wurl).then(r => r.blob())
-                wallpaperPayload = await blobToDataUrl(blob)
-              } catch {
-                wallpaperPayload = null
-              }
-            }
-          }
-        }
-        // v3: the rotation pool travels as bytes too — fetch each image from
-        // its serve route and embed it, so an import on another machine
-        // rebuilds the pool instead of pointing at files it does not have.
-        let pool: RotationPoolEntry[] | undefined
-        const rotItems = rRotation().items
-        if (rotItems.length > 0) {
-          pool = []
-          for (const it of rotItems) {
-            try {
-              const blob = await fetch(rotationFileUrl(it.file)).then(r => {
-                if (!r.ok) throw new Error(`http ${r.status}`)
-                return r.blob()
-              })
-              pool.push({ file: it.file, thumb: it.thumb, dataUrl: await blobToDataUrl(blob) })
-            } catch {
-              // One unreadable pool image must not lose the whole export; the
-              // import tolerates a pool shorter than the metadata.
-              console.warn(`dsh-any-background: export skipped a rotation image (${it.file})`)
-            }
-          }
-          if (pool.length === 0) pool = undefined
-        }
-        const payload = {
-          version: 3,
-          exportedAt: new Date().toISOString(),
-          config: cfg,
-          wallpaper: wallpaperPayload,
-          video: videoPayload,
-          pool,
-        }
-        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = 'dsh-any-theme.json'
-        a.click()
-        // Firefox and Safari start the download asynchronously; revoking in the
-        // same tick can abort it. releaseFontPreview below already uses this
-        // delayed-revoke pattern for the same reason.
-        window.setTimeout(() => URL.revokeObjectURL(url), 4000)
-      },
-      // Import a theme JSON: apply the config to memory, then persist through
-      // the same paths as manual edits — config → theme-config.json, wallpaper
-      // base64 → wallpaper.jpg (decoded on the node half). For generated
-      // backgrounds the image is reconstructed from params instead of persisted.
-      importTheme: async (file: File): Promise<boolean> => {
-        try {
-          const data: unknown = JSON.parse(await file.text())
-          if (!data || typeof data !== 'object') return false
-          const d = data as { version?: number; config?: unknown; wallpaper?: unknown; video?: unknown; pool?: unknown }
-          if (typeof d.config !== 'object' || d.config === null) return false
-          adoptConfig(d.config)
-          if (cfg.backgroundType === 'video') {
-            const video = typeof d.video === 'string' && /^data:video\//.test(d.video) ? d.video : null
-            if (video !== null) {
-              // Decode the embedded data URL to a blob and play it instantly
-              // from a local object URL while the bytes stream to disk in the
-              // background (the data-URL RPC path stays as the small fallback).
-              let blob: Blob | null = null
-              try { blob = await fetch(video).then(r => r.blob()) } catch { blob = null }
-              if (blob !== null) {
-                // Fire and forget: the import's own success/failure is already
-                // reported, and the embedded video typically exceeds the upload
-                // limit anyway (the same cap that made the fetch path win).
-                void playVideoFromBlob(blob, cfg.videoMime)
-              } else {
-                const ok = await persistVideo(video)
-                const live = ok ? VIDEO_SERVE_URL : video
-                setWpVideoUrl(live, cfg.videoMime)
-                applyWp()
-                captureAndApplyVideo(rWpVideo())
-              }
-            } else {
-              // Export lacked the video payload: fall back to no background.
-              setWpVideoUrl(null, null)
-              void persistVideo(null)
-              cfg.backgroundType = 'image'
-              setWpImageUrl(null)
-              setWpUrl(null)
-              persistWallpaper(null)
-              applyThemeColor()
-            }
-          } else if (cfg.backgroundType === 'image') {
-            const wallpaper = typeof d.wallpaper === 'string' && /^data:image\//.test(d.wallpaper) ? d.wallpaper : null
-            setWpImageUrl(wallpaper)
-            setWpUrl(wallpaper)
-            persistWallpaper(wallpaper)
-            applyThemeColor()
-          } else {
-            setWpImageUrl(null)
-            setWpUrl(null)
-            persistWallpaper(null)
-            // Reconstruct the imported dynamic background from its saved params.
-            // Import means "restore what I exported", so the seed/params must be
-            // preserved exactly; only regenerate a fresh look when the user has
-            // that preference enabled — mirroring the boot-restore branch.
-            if (cfg.regenerateOnReload) regenerateGeneratedBg()
-            else if (cfg.generatedBg) updateGeneratedBg(cfg.generatedBg)
-          }
-          // v3 payloads carry the rotation pool's bytes: restore them under
-          // their exported names so the imported metadata is live here. A v2
-          // export could not carry bytes — its pool entries would point at
-          // files this machine never got, so those drop to an empty pool
-          // rather than dead entries that fail on every activation.
-          const poolRaw = d.pool
-          if (Array.isArray(poolRaw)) {
-            if (poolRaw.length > 0) {
-              const r = await rotationRestore(poolRaw as RotationPoolEntry[])
-              if (r.ok && r.items) {
-                cfg.rotation = { ...cfg.rotation, items: r.items, current: Math.min(cfg.rotation.current, Math.max(0, r.items.length - 1)) }
-              } else {
-                console.warn('dsh-any-background: rotation pool restore failed', r.error)
-              }
-            } else if (cfg.rotation.items.length > 0) {
-              cfg.rotation = { ...cfg.rotation, items: [], current: 0 }
-            }
-          } else if ((typeof d.version !== 'number' || d.version < 3) && cfg.rotation.items.length > 0) {
-            cfg.rotation = { ...cfg.rotation, items: [], current: 0 }
-          }
-          persistConfig()
-          // The imported file carries profiles / rotation / schedule / scheme
-          // too: push them into the meta store or the panels keep rendering the
-          // previous lists until the next reload.
+        return true
+      }),
+      setItemOptions: (files, options) => themeAction(async () => {
+        const rot = rRotation()
+        const rotation = { ...rot, items: patchItems(rot.items, files, options) }
+        if (await rpcCall('writeConfig', { config: { ...cfg, rotation } }) !== true || disposed) return false
+        cfg.rotation = rotation
+        applyWp(); syncBg(); syncMetaNow()
+        return true
+      }),
+      setBgMode: mode => {
+        const rot = rRotation()
+        const current = cfg.backgroundType === 'image' && rot.items.find(it => it.file === rot.activeFile)
+        if (current && current.bgMode) {
+          cfg.rotation = { ...rot, items: patchItems(rot.items, [current.file], { bgMode: mode }) }
           syncMetaNow()
-          if (rHasColor()) {
-            const [h, s, l] = rColor()
-            registerCustom(h, s, l)
-          }
-          syncBg()
-          if (rHasColor()) {
-            colorRev++
-            bound?.syncColor(hslToHsv(...rColor()), colorRev)
-          }
-          return true
-        } catch {
-          return false
-        }
+        } else cfg.bgMode = mode
+        applyWp(); syncBg(); saveConfig()
       },
       // Save the current appearance as a named profile (oldest dropped at 20).
       saveProfile: (name: string): boolean => {
@@ -1047,18 +954,22 @@ export function apply(ctx: Ctx): void {
       },
       setRotation: (patch: Partial<Pick<typeof cfg.rotation, 'enabled' | 'mode' | 'interval'>>): void => {
         cfg.rotation = { ...rRotation(), ...patch }
-        if (patch.enabled === true) void maybeRotate()
         persistConfig()
         syncMetaNow()
+        if (patch.enabled === true) void maybeRotate()
       },
       addRotationItems: async (files: File[]): Promise<boolean> => {
+        const owner = cfg
+        if (!await flushSave() || disposed || owner !== cfg) return false
         let added = false
         for (const f of files) {
           if (!f.type.startsWith('image/')) continue
           const dataUrl = await readImgAsync(f)
           if (!dataUrl) continue
           const thumb = await makeThumb(dataUrl)
+          if (disposed || owner !== cfg) return false
           const r = await rotationAdd(dataUrl, thumb ?? '')
+          if (disposed || owner !== cfg) return false
           if (r.ok && r.items !== undefined) {
             cfg.rotation = { ...rRotation(), items: r.items as RotationItem[] }
             added = true
@@ -1074,16 +985,20 @@ export function apply(ctx: Ctx): void {
         return added
       },
       removeRotationItem: async (index: number): Promise<boolean> => {
+        const owner = cfg
+        if (!await flushSave() || disposed || owner !== cfg) return false
         const r = await rotationRemove(index)
-        if (!r.ok || r.items === undefined) return false
+        if (disposed || owner !== cfg || !r.ok || r.items === undefined) return false
         const rot = rRotation()
         cfg.rotation = {
           ...rot,
           items: r.items as RotationItem[],
+          activeFile: rot.items[index]?.file === rot.activeFile ? null : rot.activeFile,
           current: Math.max(0, Math.min(rot.current >= index ? rot.current - 1 : rot.current, Math.max(0, r.items.length - 1))),
         }
         persistConfig()
         syncMetaNow()
+        applyWp(); syncBg()
         return true
       },
       rotateNow: async (): Promise<boolean> => {
@@ -1101,7 +1016,9 @@ export function apply(ctx: Ctx): void {
       // client switches to video mode and plays from the serve URL, then
       // captures the preview frame through the same path as local uploads.
       setVideoFromUrl: async (url: string): Promise<boolean> => {
+        const owner = cfg
         const r = await rpcSetVideoFromUrl(url)
+        if (disposed || owner !== cfg) return false
         if (!r.ok || !r.mime) {
           console.warn('dsh-any-background: video url fetch failed', r.error)
           return false
@@ -1110,7 +1027,7 @@ export function apply(ctx: Ctx): void {
         cfg.backgroundType = 'video'
         setWpUrl(null)
         cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
-        setWpVideoUrl(VIDEO_SERVE_URL, r.mime)
+        setWpVideoUrl(mediaUrl(VIDEO_SERVE_URL), r.mime)
         applyWp()
         saveConfig()
         syncBg()
@@ -1208,7 +1125,7 @@ export function apply(ctx: Ctx): void {
 
   // 9. Flush any pending debounced config write when the page is hidden or
   // closed, so the last slider position is never lost to the debounce window.
-  const onPageHide = (): void => flushSave()
+  const onPageHide = (): void => { void flushSave() }
   window.addEventListener('pagehide', onPageHide)
   ctx.effect(() => () => window.removeEventListener('pagehide', onPageHide), 'dsh-any-background: pagehide flush')
 }

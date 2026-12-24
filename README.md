@@ -31,11 +31,19 @@ A **DeepSeek Harness** appearance plugin with custom theme colors, image, video 
     <td align="center"><img src="example_img/image-9.png" width="440" alt="Geometric background, low-poly mode"><br/><em>Generated background · geometric low-poly</em></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><img src="example_img/image-10.png" width="440" alt="Config export and import"><br/><em>Export and import configs to share them</em></td>
+    <td align="center"><img src="example_img/paired-themes.png" width="440" alt="Paired themes"><br/><em>Switch, edit and pair themes (browser fixture)</em></td>
+    <td align="center"><img src="example_img/bulk-wallpapers.png" width="440" alt="Select wallpapers"><br/><em>Layout and rotation for selected images (browser fixture)</em></td>
   </tr>
 </table>
 
 ## Features
+
+### Paired light and dark themes
+
+1. Export a backup in **Settings → Theme → Profile**. In **Pair light and dark themes**, choose a single-theme JSON export for each side and select **Pair and apply**. Both are validated before replacing the current setup. Legacy v1/v2 exports did not include rotation images, so those pools cannot be restored.
+2. The pair initially follows the **device viewing the page**. Use the top bar to select Light, Dark, Follow system or a fixed schedule. Edit the times under Profile. Each side keeps its own palette, surfaces, background, framing, pool and rotation progress. Switching and exporting do not trigger reload rotation. The custom font file stays local and shared; it is not embedded in exports.
+3. Under Profile, select either or both themes to change the default layout, rotation switch, order or frequency. Fields left at **No change** are preserved. In **Background → Wallpaper rotation**, check multiple images or select all to assign a layout, restore inheritance, exclude from automatic rotation or include again. Explicit image layouts override the theme default. Manual images can still be clicked.
+4. Export both themes (v4) or only the active side (v3). Use the normal import button to restore a pair; importing a single export returns to single-theme mode. Existing setups continue to work without pairing. Ordinary appearance profiles switch colors and surfaces, not wallpapers.
 
 ### Color & theme
 
@@ -43,7 +51,7 @@ A **DeepSeek Harness** appearance plugin with custom theme colors, image, video 
 - **Precise HSL / RGB input** — Numeric entry, bidirectionally synced with the wheel.
 - **Task status highlight** — Unread completions use soft green, pending approvals / plan reviews / questions muted gold, and execution errors rose. Settings → Theme → Color has separate completion and notification colors plus shared strength. Sidebar tasks and search results follow the host's native status; reading or resolving a reminder removes its highlight. A translucent tint preserves the wallpaper, with a slim status marker and a text shadow. Strength equals the actual tint alpha (32% by default); 0 restores host paint. Use Extract from background with Auto scheme when changing wallpapers. Reset either swatch to its default. Profiles and theme export/import include these settings.
 - **Smart extraction / eyedropper** — One click derives a theme color from the wallpaper (sampling the visible area and discarding gray, near-black and near-white), or hover any pixel to pick it. Video wallpapers contribute an auto-captured frame. All client-side.
-- **Forced light / dark scheme** — Light, dark or auto. In auto the surface and font direction follow the accent color's lightness (dark pick → light text), falling back to the wallpaper's brightness when no accent is set.
+- **Single-theme scheme** — Light, dark or auto. In auto the surface and font direction follow the accent color's lightness (dark pick → light text), falling back to the wallpaper's brightness when no accent is set.
 - **Theme export / import** — A self-contained `dsh-any-theme.json` (config + wallpaper + the whole rotation pool) that restores anywhere.
 - **Presets & profiles** — Six one-click presets plus named profiles that can be renamed and duplicated; deleting asks for confirmation twice.
 
@@ -55,7 +63,7 @@ A **DeepSeek Harness** appearance plugin with custom theme colors, image, video 
 - **Generated backgrounds** — Mesh gradient, Shader or geometric patterns, with adjustable spread and intensity and a lockable seed.
 - **Wallpaper rotation** — Build a pool with the thumbnail picker, click a thumbnail to apply it directly, and rotate by shuffle or order on every refresh / hourly / daily / weekly; the cadence advances while the page stays open, not only on reload.
 - **URL wallpaper daily refresh** — A wallpaper applied from a URL can re-download itself on the day boundary, for sources that serve a new image over time.
-- **Day / night switch** — A day profile and a night profile, switched on a fixed schedule or by following the OS dark mode.
+- **Day / night switch** — A single theme can switch between two appearance profiles on a schedule or with the OS. The pair bar takes precedence over these profile schedules when paired.
 
 ### Per-surface opacity & blur
 
@@ -141,9 +149,9 @@ pnpm dsh web
 
 - **Integration form**: an official Profile Bundle — `package.json` declares `dsh.bundle.patch: ./cordis.patch.yml` (a loader insert layer) and the repository ships ready-to-use prebuilt artifacts (`lib/index.js`, `lib/client.js`). No install scripts, no postinstall, no native binaries, no build step at install time.
 - **Filesystem**: the server half reads and writes only inside `<dsh home>/.dsh-any-background-data/` (config, wallpaper, rotation pool, video, font) and touches nothing outside it; config writes are atomic (temp file + rename). These files live on the real disk, so they are **outside generation restore — it neither captures nor rolls them back**; deleting the directory is a full plugin reset.
-- **Network**: exactly one outbound fetch, and only when the user pastes an http/https image or video URL and presses Apply. No telemetry, no other external calls.
+- **Network**: applying a wallpaper or video URL and daily URL refresh (including URLs from imports) make outbound requests. Only import trusted themes. No telemetry.
 - **Shell / native**: none. No `child_process`, no native modules, no dynamically downloaded binaries.
-- **HTTP surface**: only `/dsh-any-background/{video,wallpaper,font}` (GET/HEAD streaming) with the matching `*/upload` POST routes (100 MB cap), plus the dedicated RPC channel `/dsh-any-background`, all under the local dsh web server. No extra listening ports.
+- **HTTP surface**: media, rotation, uploads and RPC share the host's `/dsh-any-background` prefix. No extra listening ports. Writes require authentication. `theme/upload` stages assets before atomically switching the configuration. Limits: 8 MB of import metadata, 100 MB per image or font, 2 GB per video and 30 pool items per side. Browser memory and JSON string limits also apply to large imports and exports.
 - **Restart required**: the first install needs a (re)start of `dsh web` to load the client bundle; settings changes afterwards apply live and persist automatically. Changing plugin version requires a restart to pick up the new `lib/client.js`.
 - **Tests & verification**: `pnpm run typecheck` (full tsc check), `pnpm run bundle` (tsdown emits `lib/`), and `npm test`, which starts the real host half and round-trips config writes, reads and profiles plus the upload fence. Visual changes go through two further paths: a local mock page that measures computed values, and real `dsh web` testing slider by slider.
 - **Known limitations**:
@@ -153,14 +161,14 @@ pnpm dsh web
 
 ## Changelog
 
+### 0.6.0
+- Pair light and dark exports and switch manually, with the OS or on a schedule. Back up both sides or export just one.
+- Batch-edit layout and rotation across themes. Select multiple pool images to override layout, exclude or re-include them in rotation. Navigation now wraps in narrow sidebars.
+
 ### 0.5.5
 - Raise the minimum supported DSH build to `0.2.2-alpha.2`; remove earlier host adapters, declarations, and old-structure selector fallbacks.
 - Support DSH `0.3.0-rc.2`. Shorter version ranges and a matching `dsh-home-paths` dependency fix dshmarket incorrectly reporting DSH 0.3 as incompatible (#47).
 - Restore the Theme navigation icon, keep English tabs visible in narrow settings panels and fix invisible button text in default themes. Reduced motion now skips delays when switching pages. See the [host adaptation guide](docs/host-adaptation.md).
-
-### 0.5.4
-- Fix desktop shells such as dsh-tauri covering wallpapers with an opaque `#root` background (issue #46). Clear that background only while an image, video or generated wallpaper layer exists; removal or plugin disposal restores the shell's current background, including appearance styles injected later.
-- Add desktop/mobile browser regression checks for shell style ordering, visible wallpaper pixels and lifecycle cleanup. A complete DSH web host passed upload, reload and removal; native dsh-tauri window behavior remains untested. See the [verification record](docs/issue-46-2026-12-11.md).
 
 ## License
 

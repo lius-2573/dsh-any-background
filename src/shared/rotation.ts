@@ -1,5 +1,5 @@
 /**
- * Rotation-cadence math shared by BOTH halves.
+ * Rotation settings and cadence math shared by BOTH halves.
  *
  * The client used to carry a hand-mirrored copy of this logic, and a drift
  * between the two (the server advancing on one week boundary, the client's
@@ -7,6 +7,51 @@
  * One implementation, inlined into both bundles by tsdown — change daily/weekly
  * semantics here only.
  */
+
+const BG_MODES = ['fit', 'fill', 'stretch', 'tile', 'center'] as const
+export type BgMode = typeof BG_MODES[number]
+const isBgMode = (value: unknown): value is BgMode => BG_MODES.includes(value as BgMode)
+
+interface StoredOptions { bgMode?: BgMode; excluded?: boolean }
+interface RotationItem extends StoredOptions { file: string; thumb: string }
+
+/** Omitted fields are untouched. null and false explicitly clear their overrides. */
+export interface ItemOptions { bgMode?: BgMode | null; excluded?: boolean }
+
+/** Only non-default options travel with an item in the config / exported pool. */
+export function itemOptions(raw: unknown): StoredOptions {
+  const options: StoredOptions = {}
+  if (!raw || typeof raw !== 'object') return options
+  const { bgMode, excluded } = raw as ItemOptions
+  if (isBgMode(bgMode)) options.bgMode = bgMode
+  if (excluded === true) options.excluded = true
+  return options
+}
+
+export function patchItems(items: RotationItem[], files: readonly string[], patch: ItemOptions): RotationItem[] {
+  const selected = new Set(files)
+  const options = itemOptions(patch)
+  const next = structuredClone(items)
+  for (const item of next) {
+    if (!selected.has(item.file)) continue
+    if (patch?.bgMode === null) delete item.bgMode
+    if (patch?.excluded === false) delete item.excluded
+    Object.assign(item, options)
+  }
+  return next
+}
+
+/** The cursor survives non-pool uploads. Only the actual image may override
+ *  its theme's default, even when manually picked while excluded or paused. */
+export function effectiveBgMode(config: {
+  bgMode: BgMode
+  backgroundType: string
+  rotation: { activeFile: string | null; items: readonly RotationItem[] }
+}): BgMode {
+  const { activeFile, items } = config.rotation
+  if (config.backgroundType !== 'image' || !activeFile) return config.bgMode
+  return itemOptions(items.find(item => item.file === activeFile)).bgMode ?? config.bgMode
+}
 
 /** Everything the cadence math needs; both halves' RotationConfig satisfy it. */
 export interface RotationCadence {
@@ -17,6 +62,26 @@ export interface RotationCadence {
   items: ReadonlyArray<unknown>
   lastRotate: string | null
 }
+
+type RotationSettings = Pick<RotationCadence, 'enabled' | 'mode' | 'interval'>
+export type BatchPatch = Partial<RotationSettings & { bgMode: BgMode }>
+
+/** Clone the whole branch: editing one theme's pool or framing later must not
+ *  mutate its pre-batch snapshot. Never spread arbitrary RPC keys into it. */
+export function applyBatchPatch<T extends { bgMode: BgMode; rotation: RotationSettings }>(config: T, patch: BatchPatch): T {
+  const next = structuredClone(config)
+  const { bgMode, enabled, mode, interval } = patch ?? {}
+  if (isBgMode(bgMode)) next.bgMode = bgMode
+  if (typeof enabled === 'boolean') next.rotation.enabled = enabled
+  if (mode === 'order' || mode === 'shuffle') next.rotation.mode = mode
+  if (interval === 'reload' || interval === 'hourly' || interval === 'daily' || interval === 'weekly') {
+    next.rotation.interval = interval
+  }
+  return next
+}
+
+/** Legacy pools and cadence-only callers need not supply item metadata. */
+const included = (item: unknown): boolean => (item as StoredOptions | null)?.excluded !== true
 
 /** ISO week key (Monday-first). */
 export function isoWeekKey(d: Date): string {
@@ -30,7 +95,7 @@ export function isoWeekKey(d: Date): string {
 
 /** Whether the pool should advance right now. */
 export function rotationDue(rot: RotationCadence, now: Date = new Date()): boolean {
-  if (!rot.enabled || rot.items.length === 0) return false
+  if (!rot.enabled || !rot.items.some(included)) return false
   if (rot.interval === 'reload') return true
   const last = rot.lastRotate !== null ? new Date(rot.lastRotate) : null
   if (last === null || isNaN(last.getTime())) return true
@@ -48,19 +113,20 @@ const hourKey = (d: Date): number => Math.floor(d.getTime() / 3_600_000)
  *  Only the time-based cadences tick live; 'reload' is a once-per-READ pick
  *  (the server advances it inside the `read` itself), so a live tick driving
  *  it would flip the wallpaper every 30 s — exactly the v0.4.0 regression
- *  (rotationDue is unconditionally true for 'reload'). */
+ *  (rotationDue is always true for an enabled 'reload' pool with eligible items). */
 export function rotationAdvancesLive(rot: Pick<RotationCadence, 'interval'>): boolean {
   return rot.interval !== 'reload'
 }
 
-/** Pick the next pool index under the configured mode. */
-export function pickNextRotationIndex(rot: RotationCadence): number {
-  const n = rot.items.length
-  if (n === 0) return -1
-  if (rot.mode === 'shuffle' && n > 1) {
-    let idx = rot.current
-    while (idx === rot.current) idx = Math.floor(Math.random() * n)
-    return idx
+/** Return an ORIGINAL pool index. Draw directly among eligible alternatives
+ *  rather than retrying or skipping forward from a random excluded item. */
+export function pickNextRotationIndex(rot: RotationCadence, random = Math.random): number {
+  const eligible: number[] = []
+  rot.items.forEach((item, i) => { if (included(item)) eligible.push(i) })
+  if (eligible.length < 2) return eligible[0] ?? -1
+  if (rot.mode === 'shuffle') {
+    const alternatives = eligible.filter(i => i !== rot.current)
+    return alternatives[Math.floor(random() * alternatives.length)]!
   }
-  return (rot.current + 1) % n
+  return eligible.find(i => i > rot.current) ?? eligible[0]!
 }

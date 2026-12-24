@@ -5,7 +5,7 @@ import { hsvToHsl, hslToRgb, hslToHsv, rgbToHex } from '../../utils/color'
 import { ColorWheel } from '../ColorWheel'
 import { ColorInputs } from '../ColorInputs'
 import { ColorPicker } from '../ColorPicker'
-import { PipetteIcon, SparkleIcon, RefreshIcon } from '../icons'
+import { PipetteIcon, SparkleIcon, RefreshIcon, MoonIcon } from '../icons'
 import { LiveSlider } from '../LiveSlider'
 import { cfg } from '../../state'
 import { taskHighlightColor } from '../../task-highlight'
@@ -16,12 +16,14 @@ const SWATCHES: Array<[number, number, number]> = [
   [174, 0.68, 0.48], [208, 0.72, 0.55], [252, 0.68, 0.6], [300, 0.64, 0.58],
 ]
 
-export function ColorPage({ p, notify }: { p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void }) {
+export function ColorPage({ p, notify, busy, openMerge }: {
+  p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void; busy: boolean; openMerge?: () => void
+}) {
   const { t, hue, sat, lit, setColor, extractColor, setSchemeOverride, useStore } = p
   // Field-level subscriptions: only url (extract/eyedropper gating), the forced
   // scheme and the stored color change this page's output.
   const storeUrl = useStore((s: ThemeStoreState) => s.url)
-  const schemeOverride = useStore((s: ThemeStoreState) => s.schemeOverride)
+  const schemeOverride = useStore((s: ThemeStoreState) => s.pair ? null : s.schemeOverride)
   const color = useStore((s: ThemeStoreState) => s.color)
   const metaRev = useStore((s: ThemeStoreState) => s.metaRev)
   void metaRev
@@ -52,7 +54,12 @@ export function ColorPage({ p, notify }: { p: ThemeSectionProps; notify: (msg: s
     <>
       <header className="dab-head dab-rise" style={{ '--d': 0 } as CSSProperties}>
         <div className="dab-overline">Accent</div>
-        <h2 className="dab-h1">{t('colorTitle')}</h2>
+        <div className="dab-row-head dab-color-heading">
+          <h2 className="dab-h1">{t('colorTitle')}</h2>
+          {openMerge && <button type="button" className="dab-btn" onClick={openMerge}>
+            <MoonIcon size={14} />{t('pairOpen')}
+          </button>}
+        </div>
         <p className="dab-desc">{t('descColor')}</p>
       </header>
 
@@ -139,7 +146,7 @@ export function ColorPage({ p, notify }: { p: ThemeSectionProps; notify: (msg: s
       </section>
 
       {/* Forced interface scheme */}
-      <section className="dab-card dab-rise" style={{ '--d': 4 } as CSSProperties}>
+      {schemeOverride && <section className="dab-card dab-rise" style={{ '--d': 4 } as CSSProperties}>
         <div className="dab-swatch-title">{t('schemeTitle')}</div>
         <div className="dab-seg" style={{ '--w': '86px' } as CSSProperties}>
           <div className="dab-seg-thumb" style={{ transform: `translateX(${schemeOverride === 'light' ? 0 : schemeOverride === 'dark' ? 86 : 172}px)` }} />
@@ -148,10 +155,10 @@ export function ColorPage({ p, notify }: { p: ThemeSectionProps; notify: (msg: s
           <button type="button" className={`dab-seg-item${schemeOverride === 'auto' ? ' is-active' : ''}`} onClick={() => setSchemeOverride('auto')}>{t('schemeAuto')}</button>
         </div>
         <p className="dab-hint" style={{ marginTop: 10 }}>{t('schemeHint')}</p>
-      </section>
+      </section>}
 
       {/* Eyedropper modal */}
-      {pickerOpen && storeUrl ? (
+      {!busy && pickerOpen && storeUrl ? (
         <ColorPicker url={storeUrl} t={t} onClose={() => setPickerOpen(false)}
           onPick={hsv => { setColor(hsv[0], hsv[1], hsv[2]); setPickerOpen(false) }} />
       ) : null}

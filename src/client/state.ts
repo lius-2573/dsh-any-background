@@ -1,5 +1,7 @@
 import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, UrlRefreshConfig } from './types'
 import { DEFAULT_TASK_HIGHLIGHT, normalizeTaskHighlight } from '../shared/task-highlight.ts'
+import { effectiveBgMode, itemOptions } from '../shared/rotation.ts'
+import type { PairState } from '../shared/themes.ts'
 
 export const DEFAULT_CONFIG: ThemeConfig = {
   color: null,
@@ -57,7 +59,7 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   captionInk: 'auto',
   protectThirdParty: true,
   profiles: [],
-  rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, items: [], lastRotate: null },
+  rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, activeFile: null, items: [], lastRotate: null },
   urlRefresh: { enabled: false, url: '', last: null },
   schedule: { enabled: false, mode: 'time', dayProfile: null, nightProfile: null, dayStart: '07:00', nightStart: '19:00' },
   schemeOverride: 'auto',
@@ -78,6 +80,7 @@ export function adoptCaptionInk (v: unknown): CaptionInkMode {
 // and it is synced to disk via the RPC layer.
 export let cfg: ThemeConfig = { ...DEFAULT_CONFIG, taskHighlight: { ...DEFAULT_CONFIG.taskHighlight }, opacities: { ...DEFAULT_CONFIG.opacities }, blurs: { ...DEFAULT_CONFIG.blurs }, strokes: structuredClone(DEFAULT_CONFIG.strokes), bgState: { ...DEFAULT_CONFIG.bgState }, bgStates: {}, videoBgState: { ...DEFAULT_CONFIG.videoBgState } }
 export let wpImageUrl: string | null = null
+export let pair: PairState | null = null
 // Retained across background-type switches so coming back to image/video
 // restores the original upload.
 export let wpUrl: string | null = null
@@ -181,7 +184,7 @@ export function rHasColor(): boolean { return cfg.color !== null }
 export function rColor(): [number, number, number] { return cfg.color ?? [220, 0.55, 0.25] }
 export function rWpImage(): string | null { return wpImageUrl }
 export function rWpVideo(): string | null { return wpVideoUrl }
-export function rBgMode(): BgMode { return cfg.bgMode ?? DEFAULT_CONFIG.bgMode }
+export function rBgMode(): BgMode { return effectiveBgMode(cfg) }
 export function rChatTextOpacity(): number { return clamp01(cfg.chatTextOpacity, DEFAULT_CONFIG.chatTextOpacity) }
 export function rTrajectoryOpacity(): number { return clamp01(cfg.trajectoryOpacity, DEFAULT_CONFIG.trajectoryOpacity) }
 /** Display URL: the uploaded image/video snapshot per active type, else the generated snapshot. */
@@ -269,6 +272,7 @@ export function rSchedule(): ScheduleConfig {
   return cfg.schedule && typeof cfg.schedule === 'object' ? { ...DEFAULT_CONFIG.schedule, ...cfg.schedule } : { ...DEFAULT_CONFIG.schedule }
 }
 export function rSchemeOverride(): SchemeOverride {
+  if (pair) return pair.active
   return cfg.schemeOverride === 'light' || cfg.schemeOverride === 'dark' ? cfg.schemeOverride : 'auto'
 }
 export function rActiveProfile(): string | null { return cfg.activeProfile }
@@ -382,13 +386,14 @@ function adoptRotation(raw: unknown): RotationConfig {
         return typeof i?.file === 'string' && /^[\w-]+\.(jpg|jpeg|png|gif|webp)$/i.test(i.file)
       })
       .slice(0, 30)
-      .map(it => ({ file: it.file, thumb: typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= 65536 ? it.thumb : '' }))
+      .map(it => ({ file: it.file, thumb: typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= 65536 ? it.thumb : '', ...itemOptions(it) }))
     : []
   return {
     enabled: r.enabled === true,
     mode: r.mode === 'order' ? 'order' : 'shuffle',
     interval: r.interval === 'reload' || r.interval === 'hourly' || r.interval === 'weekly' ? r.interval : 'daily',
-    current: num(r.current, 0),
+    current: Math.min(Math.max(0, items.length - 1), Math.max(0, Math.floor(num(r.current, 0)))),
+    activeFile: items.find(it => it.file === r.activeFile)?.file ?? null,
     items,
     lastRotate: typeof r.lastRotate === 'string' ? r.lastRotate : null,
   }
@@ -443,7 +448,8 @@ function adoptBgStates(raw: unknown): Record<string, BgState> {
 }
 
 /** Move a possibly-absent partial config into the shape the UI reads. */
-export function adoptConfig(raw: unknown): void {
+export function adoptConfig(raw: unknown, selection: PairState | null = null): void {
+  pair = selection
   const c = (raw ?? {}) as Partial<ThemeConfig> & { opacity?: unknown }
   const color = Array.isArray(c.color) && c.color.length === 3
     ? [c.color[0], c.color[1], c.color[2]] as [number, number, number]

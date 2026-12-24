@@ -26,7 +26,10 @@ export const UI_CSS = `
 .dab-root button{font-family:inherit}
 
 /* ── shell: nav rail + page body ─────────────────────────────────────────── */
-.dab-shell{display:grid;grid-template-columns:158px minmax(0,1fr);gap:26px;align-items:start;padding-bottom:8px;width:100%;max-width:980px;margin:0 auto}
+.dab-shell{display:grid;grid-template-columns:158px minmax(0,1fr);gap:26px;align-items:start;border:0;padding:0 0 8px;min-inline-size:0;width:100%;max-width:980px;margin:0 auto}
+.dab-shell:disabled{pointer-events:none}
+.dab-pane{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;gap:12px}
+.dab-color-heading{flex-wrap:wrap}
 .dab-nav{position:sticky;top:0;display:flex;flex-direction:column;gap:18px}
 .dab-brand{display:flex;align-items:center;gap:10px;padding:2px 6px}
 .dab-brand-tile{width:30px;height:30px;flex:none;border-radius:9px;display:grid;place-items:center;color:var(--dsw-alias-label-primary-inverted,var(--dsw-alias-brand-text));background:var(--dsw-alias-brand-primary);box-shadow:0 4px 14px -4px var(--dsw-alias-brand-primary)}
@@ -271,6 +274,12 @@ export const UI_CSS = `
 .dab-profile-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .dab-profile-name{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dab-profile-sub{font-family:var(--dab-mono);font-size:10px;color:var(--dsw-alias-label-tertiary)}
+@container (max-width:720px){
+  .dab-profile-row{flex-wrap:wrap;gap:7px}
+  .dab-profile-meta{flex:1 1 calc(100% - 30px)}
+  .dab-profile-row .dab-btn{padding:0 8px}
+  .dab-profile-row .dab-urlinput{min-width:0;flex-basis:100%}
+}
 .dab-btn-confirm{background:var(--dsw-alias-state-error-primary)!important;color:#fff!important;border-color:transparent!important}
 .dab-select{height:32px;padding:0 10px;border-radius:9px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-size:12px;outline:none;cursor:pointer;max-width:180px}
 .dab-select:focus{border-color:var(--dsw-alias-brand-primary)}
@@ -290,26 +299,59 @@ export const UI_CSS = `
 .dab-time-label{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary))}
 .dab-time-label svg{color:var(--dsw-alias-brand-primary);flex:none}
 .dab-time-label .dab-select,.dab-time-label .dab-timeinput{flex:1;min-width:0}
+
+/* Paired themes. The bar stays outside the sidebar's scrolling page. In
+ * settings it only stacks above this plugin's own page, below host overlays. */
+.dab-pair-bar{position:sticky;top:0;z-index:1;flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:7px 12px;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:14px;background:var(--dsw-alias-button-elevated-fill,var(--dsw-alias-bg-layer-1))}
+.dab-pair-options{display:grid;grid-template-columns:auto auto 1fr auto;gap:5px;min-width:0}
+.dab-pair-options .dab-chip{justify-content:center;padding:3px 9px;min-height:30px;height:auto;white-space:normal;overflow-wrap:anywhere}
+.dab-pair-active{margin-left:auto;font-size:11.5px;font-weight:550;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary))}
+.dab-pair-bar .dab-chip:focus-visible,.dab-batch-field :focus-visible,.dab-pair-file:focus-within{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dab-batch-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(155px,100%),1fr));gap:12px;margin:12px 0}
+.dab-batch-field,.dab-pair-file{display:grid;grid-template-columns:minmax(0,1fr);gap:7px;min-width:0;font-size:12px;font-weight:550}
+.dab-batch-field span,.dab-pair-file span:first-child,.dab-batch-targets,.dab-batch-targets label,.dab-replace-hint{display:flex;align-items:center;gap:6px}
+.dab-batch-field .dab-select,.dab-batch-field .dab-timeinput{min-width:0;width:100%;max-width:100%}
+.dab-batch-targets{flex-wrap:wrap;gap:8px 16px;font-size:12px}
+.dab-batch-targets label{min-height:26px;cursor:pointer}
+.dab-batch-targets input,.dab-thumb-select input{margin:0;width:16px;height:16px;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
+.dab-pair-file{position:relative;padding:12px;border-radius:12px;border:1px dashed var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2)}
+.dab-pair-file:hover,.dab-pair-file:focus-within{border-color:var(--dsw-alias-brand-primary)}
+.dab-pair-file input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.dab-file-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary))}
+.dab-replace-hint{align-items:flex-start;font-size:11.5px;line-height:1.5;margin:10px 0 12px}
+.dab-replace-hint svg{flex:none;margin-top:1px}
+.dab-pair-batch .dab-hint,.dab-pair-time .dab-hint{padding:0;margin:0 0 12px}
+.dab-pair-time .dab-btn,.dab-profile-grid .dab-btn{height:auto;min-height:34px;white-space:normal;overflow-wrap:anywhere}
+@container (max-width:420px){
+  .dab-pair-options{grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
+  .dab-pair-active{margin:0 auto}
+}
+.dab-rotation,.dab-source{min-inline-size:0;margin:0}
+.dab-pool-selection{margin-top:12px}
+.dab-item-batch{margin-top:12px;padding:0 0 12px;border-block:1px solid var(--dsw-alias-border-l2)}
 .dab-thumbstrip{display:flex;flex-wrap:wrap;gap:9px;margin-top:13px}
-.dab-thumb{position:relative;width:64px;height:44px;border-radius:9px;overflow:hidden;border:1.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);display:grid;place-items:center;color:var(--dsw-alias-label-tertiary);animation:dab-list-in .3s cubic-bezier(.22,1,.36,1) both}
+.dab-thumb{position:relative;width:min(92px,100%);height:64px;border-radius:9px;overflow:hidden;border:1.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);display:grid;place-items:center;color:var(--dsw-alias-label-tertiary);animation:dab-list-in .3s cubic-bezier(.22,1,.36,1) both}
 .dab-thumb.is-current{border-color:var(--dsw-alias-brand-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-brand-primary) 25%,transparent)}
 .dab-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.dab-thumb-x{position:absolute;top:2px;right:2px;width:16px;height:16px;border:0;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;cursor:pointer;display:grid;place-items:center;opacity:0;transition:opacity .18s ease,background .18s ease;padding:0}
-.dab-thumb:hover .dab-thumb-x{opacity:1}
+.dab-thumb-x{position:absolute;top:2px;right:2px;width:24px;height:24px;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#fff;cursor:pointer;display:grid;place-items:center;transition:background .18s ease;padding:0}
 .dab-thumb-x:hover{background:var(--dsw-alias-state-error-primary)}
-/* Issue #35 ①: pool thumbnails are click-to-apply. Scoped by the role so the
- * add tile (a real <button>) and the remove cross keep their own behavior. */
-.dab-thumb[role="button"]{cursor:pointer;transition:border-color .18s ease,box-shadow .18s ease,transform .18s ease}
-.dab-thumb[role="button"]:hover{border-color:var(--dsw-alias-brand-primary);transform:translateY(-1px)}
-.dab-thumb[role="button"]:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
-.dab-thumb-apply{position:absolute;left:0;right:0;bottom:0;height:15px;display:grid;place-items:center;font-size:9.5px;line-height:1;letter-spacing:.05em;color:#fff;background:rgba(0,0,0,.55);opacity:0;transition:opacity .18s ease;pointer-events:none}
-.dab-thumb[role="button"]:hover .dab-thumb-apply,.dab-thumb[role="button"]:focus-visible .dab-thumb-apply{opacity:1}
+/* Separate controls: Space on a checkbox must not also apply the image. */
+.dab-thumb-pick{position:absolute;inset:0;display:grid;place-items:center;width:100%;height:100%;padding:0;border:0;background:none;color:inherit;cursor:pointer}
+.dab-thumb-select{position:absolute;top:2px;left:2px;display:grid;place-items:center;width:24px;height:24px;background:rgba(0,0,0,.65);border-radius:7px;cursor:pointer}
+.dab-thumb-select input{width:15px;height:15px}
+.dab-thumb:hover{border-color:var(--dsw-alias-brand-primary)}
+.dab-thumb:focus-within,.dab-chip:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.dab-thumb-select:focus-within,.dab-thumb-x:focus-visible{outline:2px solid white;outline-offset:-2px}
+.dab-thumb-apply,.dab-thumb-note{position:absolute;left:0;right:0;bottom:0;padding:3px 1px;font-size:10px;line-height:1.2;color:#fff;background:rgba(0,0,0,.7);pointer-events:none}
+.dab-thumb-apply{opacity:0}
+.dab-thumb-pick:is(:hover,:focus-visible) .dab-thumb-apply{opacity:1}
+.dab-thumb-pick:is(:hover,:focus-visible) .dab-thumb-note{opacity:0}
 .dab-thumb-add{border-style:dashed;cursor:pointer;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;transition:border-color .22s ease,color .22s ease}
 .dab-thumb-add:hover{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
 .dab-chip-sep{width:1px;height:18px;background:var(--dsw-alias-border-l2);margin:0 4px;flex:none}
 
 /* ── toast ───────────────────────────────────────────────────────────────── */
-.dab-toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;height:38px;padding:0 16px;border-radius:99px;background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2));border:1px solid var(--dsw-alias-border-l2);box-shadow:0 10px 30px -8px rgba(0,0,0,.38);font-size:12.5px;z-index:10001;animation:dab-toast-in .32s cubic-bezier(.22,1,.36,1) both}
+.dab-toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;box-sizing:border-box;width:max-content;max-width:calc(100vw - 24px);min-height:38px;padding:8px 16px;overflow-wrap:anywhere;border-radius:18px;background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#222));color:var(--dsw-alias-label-primary,#fff);border:1px solid var(--dsw-alias-border-l2);box-shadow:0 10px 30px -8px rgba(0,0,0,.38);font-size:12.5px;z-index:10001;animation:dab-toast-in .32s cubic-bezier(.22,1,.36,1) both}
 .dab-toast-ok{color:var(--dsw-alias-brand-primary);display:grid;place-items:center}
 .dab-toast-err{color:var(--dsw-alias-state-error-primary);display:grid;place-items:center}
 
@@ -365,9 +407,8 @@ export const UI_CSS = `
  * dialog-sized surface. */
 [data-dab-surface="sidebar"].dab-root{height:100%;min-height:0;padding:12px 12px 0}
 [data-dab-surface="sidebar"] .dab-shell{display:flex;flex-direction:column;align-items:stretch;gap:11px;height:100%;min-height:0;max-width:none;padding-bottom:0}
-[data-dab-surface="sidebar"] .dab-nav{gap:0}
-[data-dab-surface="sidebar"] .dab-nav-list{flex-direction:row;gap:2px;overflow-x:auto;overflow-y:hidden;padding-bottom:1px}
-[data-dab-surface="sidebar"] .dab-nav-list::-webkit-scrollbar{display:none}
+[data-dab-surface="sidebar"] .dab-nav{gap:0;flex:none}
+[data-dab-surface="sidebar"] .dab-nav-list{flex-direction:row;flex-wrap:wrap;gap:2px;overflow:visible;padding-bottom:1px}
 [data-dab-surface="sidebar"] .dab-nav-ind{display:none}
 [data-dab-surface="sidebar"] .dab-nav-item{flex:none;height:32px;gap:7px;padding:0 10px;font-size:12px}
 [data-dab-surface="sidebar"] .dab-nav-item.is-active{background:var(--dsw-alias-bg-layer-2)}
@@ -432,8 +473,8 @@ export const UI_CSS = `
   .dab-nav{position:static;flex-direction:row;align-items:center;justify-content:space-between;gap:10px}
   .dab-nav-list{flex-direction:row;overflow-x:auto;scrollbar-width:none}
   [data-dab-surface="settings"] .dab-nav{flex-wrap:wrap}
-  [data-dab-surface="settings"] .dab-nav-list{flex:1 1 auto;flex-wrap:wrap;gap:4px;overflow:visible}
-  [data-dab-surface="settings"] .dab-nav-item{flex:1 0 auto;justify-content:center;gap:6px;padding:0 6px}
+  [data-dab-surface] .dab-nav-list{flex:1 1 auto;flex-wrap:wrap;gap:4px;overflow:visible}
+  [data-dab-surface] .dab-nav-item{flex:1 0 auto;justify-content:center;gap:6px;padding:0 6px}
   .dab-nav-list::-webkit-scrollbar{display:none}
   .dab-nav-ind{display:none}
   .dab-nav-item{flex:none;padding:0 10px}

@@ -1,5 +1,6 @@
-import type { RpcResultLike, UploadOutcome } from './types'
-import { cfg, adoptConfig, setWpUrl, setWpImageUrl, setWpVideoUrl, rWpImage } from './state'
+import type { RpcResultLike, UploadOutcome, ThemeConfig, RotationItem } from './types'
+import type { PairState, ThemeEnvironment } from '../shared/themes'
+import { cfg, adoptConfig, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgDark, rWpImage } from './state'
 import { adoptHostInfo } from './host-compat/release'
 
 export const RPC_CHANNEL = '/dsh-any-background'
@@ -20,14 +21,24 @@ const rpcEndpoint = (method: string): string => `${RPC_NS}/${method}`
 
 let rpcCallFn: ((endpoint: string, payload: unknown) => Promise<RpcResultLike | undefined>) | null = null
 
-/** Serve URL of the persisted custom font, filled by loadPersisted. */
+/** Serve URL of the machine-local font in the last adopted snapshot. */
 export let fontServeUrl: string | null = null
+let scope = ''
 
-export function initRpc(call: (endpoint: string, payload: unknown) => Promise<RpcResultLike | undefined>): void {
-  rpcCallFn = call
+export function mediaUrl(url: string, token = scope): string {
+  return token ? `${url}${url.includes('?') ? '&' : '?'}scope=${encodeURIComponent(token)}` : url
 }
 
-async function rpcCall(method: string, payload: unknown): Promise<unknown> {
+export function themeEnvironment(): ThemeEnvironment {
+  const now = new Date()
+  return { dark: window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? false, minutes: now.getHours() * 60 + now.getMinutes() }
+}
+
+export function initRpc(call: (endpoint: string, payload: unknown) => Promise<RpcResultLike | undefined>): void {
+  rpcCallFn = (endpoint, payload) => call(endpoint, { scope, ...payload as object })
+}
+
+export async function rpcCall(method: string, payload: unknown): Promise<unknown> {
   if (!rpcCallFn) return undefined
   try {
     const res = await rpcCallFn(rpcEndpoint(method), payload)
@@ -52,20 +63,17 @@ let saveTimer: number | undefined
  *  used to assume the save had landed. Retry once after a beat (the common
  *  Windows cause is a transient EBUSY from an antivirus scan holding the
  *  file), then say it in the log so a "settings reverted" report has a trail. */
-let writeRetryQueued = false
-async function writeNow(): Promise<void> {
-  const ok = (await rpcCall('writeConfig', { config: cfg })) === true
-  if (ok) {
-    writeRetryQueued = false
-    return
-  }
-  if (!writeRetryQueued) {
-    writeRetryQueued = true
-    window.setTimeout(() => { void writeNow() }, 1000)
-    return
-  }
-  writeRetryQueued = false
-  console.warn('dsh-any-background: the host could not persist the config — recent settings may be lost on reload (see the host log for the write error)')
+let lastWrite = Promise.resolve(true)
+function writeNow(): Promise<boolean> {
+  const payload = { scope, config: structuredClone(cfg) }
+  lastWrite = lastWrite.then(async () => {
+    if (await rpcCall('writeConfig', payload) === true) return true
+    await new Promise(resolve => window.setTimeout(resolve, 1000))
+    if (await rpcCall('writeConfig', payload) === true) return true
+    console.warn('dsh-any-background: the host could not persist the config — recent settings may be lost on reload')
+    return false
+  })
+  return lastWrite
 }
 
 export function saveConfig(): void {
@@ -76,50 +84,50 @@ export function saveConfig(): void {
   }, SAVE_DEBOUNCE_MS)
 }
 
-export function flushSave(): void {
-  if (saveTimer === undefined) return
+export function flushSave(): Promise<boolean> {
+  if (saveTimer === undefined) return lastWrite.then(ok => ok || writeNow())
+  window.clearTimeout(saveTimer)
+  saveTimer = undefined
+  return writeNow()
+}
+
+/** Persist the current config immediately (import path — no debounce). */
+export function persistConfig(): void {
   window.clearTimeout(saveTimer)
   saveTimer = undefined
   void writeNow()
 }
 
-/** Persist the current config immediately (import path — no debounce). */
-export function persistConfig(): void {
-  void writeNow()
+export interface StoredTheme {
+  config: ThemeConfig
+  pair: PairState | null
+  scope: string
+  wallpaperUrl: string | null
+  wallpaperKey: string | null
+  videoUrl: string | null
+  fontUrl: string | null
+  firstRun: boolean
+  rotated: boolean
+  host: unknown
 }
 
-/** Load the persisted theme (config + wallpaper URL + video URL) from the node
- *  half. Image and video both travel as serve URLs — never bytes — so this RPC
- *  stays tiny. Resolves true when the server advanced a due wallpaper rotation
- *  during the read — the restored wallpaper is then already the new pick.
- *  `firstRun` means the server had no theme-config.json and just materialized
- *  its defaults: the caller should persist the browser side's own defaults and
- *  re-read once so every slider starts from a value that is really on disk. */
-export async function loadPersisted(): Promise<{ rotated: boolean; firstRun: boolean; wallpaperKey: string | null }> {
-  const data = await rpcCall('read', {})
-  if (data && typeof data === 'object') {
-    const d = data as { config?: unknown; wallpaperUrl?: unknown; wallpaperKey?: unknown; videoUrl?: unknown; fontUrl?: unknown; rotated?: unknown; firstRun?: unknown; host?: unknown }
-    // Host release verdict first: feature gates read it before any appearance
-    // work runs, and it is the only source of the real version string.
-    adoptHostInfo(d.host)
-    if (d.config) adoptConfig(d.config)
-    // Uploaded image and video keep their own slots so type switches never
-    // discard them; in image mode the caller points wpUrl at it.
-    if (typeof d.wallpaperUrl === 'string') setWpImageUrl(d.wallpaperUrl)
-    else if (d.wallpaperUrl === null) setWpImageUrl(null)
-    // The video travels as a serve URL; the frame snapshot is re-captured by
-    // the boot restore in index.tsx when needed.
-    if (typeof d.videoUrl === 'string') setWpVideoUrl(d.videoUrl, cfg.videoMime)
-    else if (d.videoUrl === null) setWpVideoUrl(null, null)
-    // The custom font travels as a serve URL too; the caller applies the
-    // @font-face from it (config.fontEnabled decides whether it is active).
-    if (typeof d.fontUrl === 'string') fontServeUrl = d.fontUrl
-    else if (d.fontUrl === null) fontServeUrl = null
-    // Mirror the same rev'd URL setWpImageUrl stored, so wpUrl never diverges.
-    if (cfg.backgroundType === 'image') setWpUrl(rWpImage())
-    return { rotated: d.rotated === true, firstRun: d.firstRun === true, wallpaperKey: typeof d.wallpaperKey === 'string' ? d.wallpaperKey : null }
-  }
-  return { rotated: false, firstRun: false, wallpaperKey: null }
+export async function fetchTheme(method: 'read' | 'peek' | 'selectTheme', args: object = {}): Promise<StoredTheme> {
+  const data = await rpcCall(method, { env: themeEnvironment(), ...args }) as StoredTheme | undefined
+  if (!data?.config) throw new Error('theme unavailable')
+  return data
+}
+
+/** Bind every media URL and future write to the same validated server slot. */
+export function adoptStoredTheme(d: StoredTheme): void {
+  adoptHostInfo(d.host)
+  scope = d.scope ?? ''
+  adoptConfig(d.config, d.pair ?? null)
+  setBgDark(null)
+  setWpVideoSnapshot(null)
+  setWpImageUrl(d.wallpaperUrl ?? null)
+  setWpVideoUrl(d.videoUrl ?? null, cfg.videoMime)
+  fontServeUrl = d.fontUrl ?? null
+  setWpUrl(cfg.backgroundType === 'image' ? rWpImage() : null)
 }
 
 /** Persist a wallpaper (null removes it); one-shot, no debounce. */
@@ -213,7 +221,7 @@ export function uploadRefusalText(o: UploadOutcome, t: (key: string) => string, 
  *  — no base64 inflation that would blow the RPC body limit on large clips). */
 export async function uploadVideo(blob: Blob, mime: string): Promise<UploadOutcome> {
   try {
-    const res = await fetch(VIDEO_UPLOAD_URL, {
+    const res = await fetch(mediaUrl(VIDEO_UPLOAD_URL), {
       method: 'POST',
       headers: { 'Content-Type': mime || 'application/octet-stream' },
       body: blob,
@@ -229,7 +237,7 @@ export async function uploadVideo(blob: Blob, mime: string): Promise<UploadOutco
  *  original pixels preserved, zero base64 round-trips. */
 export async function uploadWallpaper(blob: Blob): Promise<UploadOutcome> {
   try {
-    const res = await fetch(WALLPAPER_UPLOAD_URL, {
+    const res = await fetch(mediaUrl(WALLPAPER_UPLOAD_URL), {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'image/jpeg' },
       body: blob,
@@ -275,11 +283,11 @@ export async function removeFont(): Promise<boolean> {
 // ── Wallpaper rotation RPCs ──────────────────────────────────────────────────
 
 /** Serve URL of one rotation-pool image (the export path fetches its bytes). */
-export function rotationFileUrl(file: string): string {
-  return `/dsh-any-background/rotation/file?f=${encodeURIComponent(file)}`
+export function rotationFileUrl(file: string, token = scope): string {
+  return mediaUrl(`/dsh-any-background/rotation/file?f=${encodeURIComponent(file)}`, token)
 }
 
-export interface RotationAddResult { ok: boolean; index?: number; items?: Array<{ file: string; thumb: string }>; error?: string }
+export interface RotationAddResult { ok: boolean; index?: number; items?: RotationItem[]; error?: string }
 
 /** Add an image (data URL + small thumbnail) to the server-side rotation pool. */
 export async function rotationAdd(dataUrl: string, thumb: string): Promise<RotationAddResult> {
@@ -294,11 +302,11 @@ export async function rotationAdd(dataUrl: string, thumb: string): Promise<Rotat
 }
 
 /** Remove a rotation item by index. Returns the updated items list. */
-export async function rotationRemove(index: number): Promise<{ ok: boolean; items?: Array<{ file: string; thumb: string }>; error?: string }> {
+export async function rotationRemove(index: number): Promise<RotationAddResult> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
     const res = await rpcCallFn(rpcEndpoint('rotationRemove'), { index })
-    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; items?: Array<{ file: string; thumb: string }>; error?: string }
+    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as RotationAddResult
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
@@ -312,24 +320,6 @@ export async function rotationActivate(index: number): Promise<{ ok: boolean; wa
   try {
     const res = await rpcCallFn(rpcEndpoint('rotationSet'), { index })
     if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; error?: string }
-    return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) }
-  }
-}
-
-/** One rotation-pool image travelling inside a v3 theme export. */
-export interface RotationPoolEntry { file: string; thumb: string; dataUrl: string }
-
-/** Replace the whole server-side rotation pool (theme-import path): the bytes
- *  land under their exported file names, so the imported config's pool
- *  metadata is live on this machine instead of pointing at files it does not
- *  have. */
-export async function rotationRestore(items: RotationPoolEntry[]): Promise<{ ok: boolean; items?: Array<{ file: string; thumb: string }>; error?: string }> {
-  if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
-  try {
-    const res = await rpcCallFn(rpcEndpoint('rotationRestore'), { items })
-    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; items?: Array<{ file: string; thumb: string }>; error?: string }
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }

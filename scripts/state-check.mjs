@@ -1,12 +1,12 @@
 /**
  * Pure-state checks for the client half (issue #42).
  *
- * These two units are exactly the places the persistence bugs live, and neither
- * needs a DOM:
+ * These units need no DOM:
  *   · `adoptBgStateFor` / `rememberBgState` / `seedBgStateFor` — the per-picture
  *     framing map (content key → frame). The smoke test proves the CONFIG
  *     round-trip; this proves the runtime decision "A → B → A restores A".
  *   · `profileStamp` — the saved-at label, which must carry seconds.
+ *   · Shared rotation — selection, per-item overrides and theme batch edits.
  *
  * Imported from the real TypeScript sources (Node 24 type stripping), so a copy
  * of the logic cannot drift from the shipped one.
@@ -14,9 +14,14 @@
 import assert from 'node:assert/strict'
 import {
   cfg, adoptBgStateFor, seedBgStateFor, rememberBgState, adoptConfig, currentAppearance, applyAppearance,
+  rBgMode, rScheme, rColorScheme, setBgDark,
 } from '../src/client/state.ts'
 import { profileStamp } from '../src/client/utils/date.ts'
 import { normalizeTaskHighlight } from '../src/shared/task-highlight.ts'
+import { normalizePolicy, resolveVariant } from '../src/shared/themes.ts'
+import {
+  applyBatchPatch, effectiveBgMode, itemOptions, patchItems, pickNextRotationIndex, rotationAdvancesLive, rotationDue,
+} from '../src/shared/rotation.ts'
 import { zh, en } from '../src/client/i18n.ts'
 
 assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort(), 'every UI label has both locales')
@@ -111,4 +116,102 @@ assert.match(stamp, /2026/, 'profile stamp carries the year')
 assert.doesNotMatch(stamp, /AM|PM/i, 'profile stamp is 24-hour')
 assert.equal(profileStamp('not-a-date'), '', 'unparseable stamp renders empty')
 
-console.log('state-check: PASS (task highlight, bilingual labels, per-picture framing + profile stamp)')
+// ── Shared rotation and batch edits ───────────────────────────────────────────
+
+const rotation = { enabled: true, mode: 'order', interval: 'reload', current: 0, lastRotate: null, items: [{}, {}] }
+const skip = { excluded: true }
+assert.equal(rotationDue(rotation), true)
+assert.equal(rotationAdvancesLive(rotation), false, 'reload remains read-only, not a live timer cadence')
+assert.equal(rotationDue({ ...rotation, enabled: false }), false)
+assert.equal(pickNextRotationIndex(rotation), 1)
+assert.equal(pickNextRotationIndex({ ...rotation, items: [0, 'one'] }), 1, 'legacy items stay eligible')
+for (const mode of ['order', 'shuffle']) {
+  for (const items of [[], [skip], [skip, skip]]) {
+    const empty = { ...rotation, mode, items }
+    assert.equal(rotationDue(empty), false, 'nothing can advance, even on reload')
+    assert.equal(pickNextRotationIndex(empty), -1)
+  }
+  for (const current of [0, 1]) {
+    const one = { ...rotation, mode, current, items: [skip, {}, skip] }
+    assert.equal(rotationDue(one), true)
+    assert.equal(pickNextRotationIndex(one, () => assert.fail('no random retry for a lone candidate')), 1)
+  }
+}
+const sparse = { ...rotation, items: [{}, skip, {}, {}, skip, skip, {}] }
+assert.deepEqual(sparse.items.map((_, current) => pickNextRotationIndex({ ...sparse, current })),
+  [2, 2, 3, 6, 6, 6, 0], 'order skips exclusions and wraps without reindexing the pool')
+for (const [current, expected] of [[2, [0, 3, 6]], [1, [0, 2, 3, 6]]]) {
+  const shuffle = { ...sparse, mode: 'shuffle', current }
+  const draws = Array.from({ length: 12 }, (_, i) => pickNextRotationIndex(shuffle, () => (i + 0.5) / 12))
+  for (const index of expected) assert.equal(draws.filter(i => i === index).length, 12 / expected.length,
+    'each alternative has equal weight even when the cursor itself is excluded')
+}
+
+for (const raw of [null, 1, {}, { bgMode: 'zoom', excluded: 'true' }, { bgMode: null, excluded: false }]) {
+  assert.deepEqual(itemOptions(raw), {}, 'no default or invalid option keys in stored pool items')
+}
+for (const bgMode of ['fit', 'fill', 'tile', 'center', 'stretch']) {
+  assert.deepEqual(itemOptions({ bgMode, excluded: true, other: 3 }), { bgMode, excluded: true })
+}
+const items = [{ file: 'a', thumb: 'A', bgMode: 'fill' }, { file: 'b', thumb: 'B', excluded: true }, { file: 'c', thumb: 'C' }]
+const before = structuredClone(items)
+assert.deepEqual(patchItems(items, [], { excluded: true }), items)
+assert.deepEqual(patchItems(items, ['a', 'b'], { bgMode: 'invalid', excluded: 'false' }), items)
+const edited = patchItems(items, ['b', 'c', 'missing'], { bgMode: 'tile' })
+assert.deepEqual(edited, [items[0], { ...items[1], bgMode: 'tile' }, { ...items[2], bgMode: 'tile' }])
+assert.notEqual(edited[0], items[0], 'even unselected entries do not alias the previous snapshot')
+const excluded = patchItems(edited, ['a'], { excluded: true })
+assert.deepEqual(excluded[0], { ...items[0], excluded: true })
+assert.deepEqual(patchItems(excluded, ['a', 'b'], { bgMode: null, excluded: false }),
+  [{ file: 'a', thumb: 'A' }, { file: 'b', thumb: 'B' }, edited[2]], 'clear removes both keys')
+assert.deepEqual(items, before, 'editing a selection never mutates the original pool')
+
+const theme = {
+  bgMode: 'fit', backgroundType: 'image', bgStates: { a: { zoom: 2 } },
+  rotation: { ...rotation, enabled: false, activeFile: 'b', items: edited },
+}
+assert.equal(effectiveBgMode(theme), 'tile', 'the displayed file wins, not the cursor, even if excluded or paused')
+for (const activeFile of [null, 'missing']) {
+  assert.equal(effectiveBgMode({ ...theme, rotation: { ...theme.rotation, activeFile } }), 'fit')
+}
+for (const backgroundType of ['video', 'mesh', 'shader', 'pattern']) {
+  assert.equal(effectiveBgMode({ ...theme, backgroundType }), 'fit')
+}
+const snapshot = structuredClone(theme)
+const batch = applyBatchPatch(theme, { bgMode: 'center', enabled: true, mode: 'shuffle', interval: 'weekly' })
+assert.deepEqual(batch, { ...theme, bgMode: 'center', rotation: { ...theme.rotation, enabled: true, mode: 'shuffle', interval: 'weekly' } })
+assert.equal(effectiveBgMode(batch), 'tile', 'changing the default preserves explicit item layouts')
+assert.deepEqual(applyBatchPatch(batch, { enabled: false }), { ...batch, rotation: { ...batch.rotation, enabled: false } })
+assert.deepEqual(applyBatchPatch(theme, { bgMode: 'zoom', enabled: 'true', mode: 'next', interval: 'minute', items: [], current: 9, activeFile: 'c' }), theme)
+batch.rotation.items[0].bgMode = 'stretch'
+batch.bgStates.a.zoom = 4
+assert.deepEqual(theme, snapshot, 'batch outputs own their nested settings and pool')
+
+const policy = normalizePolicy({ mode: 'auto', dayStart: '7:00', nightStart: '25:00' })
+assert.deepEqual(policy, { mode: 'system', dayStart: '07:00', nightStart: '19:00' })
+for (const [minutes, expected] of [[419, 'dark'], [420, 'light'], [1139, 'light'], [1140, 'dark']]) {
+  assert.equal(resolveVariant({ ...policy, mode: 'time' }, { minutes }), expected)
+}
+for (const active of ['light', 'dark']) {
+  assert.equal(resolveVariant(policy, { dark: active === 'dark' }), active)
+  for (const color of [null, [10, 0.2, 0.1], [10, 0.2, 0.95]]) {
+    for (const verdict of [null, false, true]) {
+      adoptConfig({ color, schemeOverride: active === 'light' ? 'dark' : 'light' }, { ...policy, id: 'test', active })
+      setBgDark(verdict)
+      assert.equal(rScheme(), active, 'the selected side owns the scheme over any imported override or wallpaper')
+      assert.equal(rColorScheme(), active, 'palette follows the same side')
+    }
+  }
+}
+adoptConfig({ schemeOverride: 'light', bgMode: 'center', rotation: { activeFile: 'a.png', current: 99, items: [
+  { file: 'a.png', bgMode: 'tile', excluded: true }, { file: 'b.png', bgMode: 'bad', excluded: 'true' },
+] } })
+assert.equal(rScheme(), 'light', 'single-theme restore detaches the old pair')
+assert.equal(rBgMode(), 'tile')
+assert.equal(cfg.rotation.current, 1)
+assert.deepEqual(cfg.rotation.items[1], { file: 'b.png', thumb: '' })
+assert.equal('rotation' in currentAppearance(), false)
+adoptConfig({ rotation: { activeFile: '../other.png' } })
+assert.equal(cfg.rotation.activeFile, null)
+assert.equal(rBgMode(), 'fit')
+console.log('state-check: PASS (task highlight, bilingual labels, framing, profile stamp, paired schemes, rotation + batch edits)')

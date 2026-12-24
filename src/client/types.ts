@@ -1,4 +1,6 @@
 import type { TaskHighlight } from '../shared/task-highlight'
+import type { PairPolicy, PairState, Variant } from '../shared/themes'
+import type { BatchPatch, BgMode, ItemOptions } from '../shared/rotation'
 
 export interface ThemeSnapshot {
   preference: string; revision: number
@@ -106,7 +108,7 @@ export type PartStrokes = Record<keyof PartBlurs, StrokeConfig>
 export type BackgroundType = 'image' | 'video' | 'mesh' | 'shader' | 'pattern'
 
 /** Adaptive placement of a static (image/video) background. */
-export type BgMode = 'fit' | 'fill' | 'stretch' | 'tile' | 'center'
+export type { BgMode } from '../shared/rotation'
 
 /** Forced interface scheme: 'auto' derives light/dark from the color's lightness. */
 export type SchemeOverride = 'auto' | 'light' | 'dark'
@@ -157,6 +159,8 @@ export interface ProfileEntry {
 export interface RotationItem {
   file: string
   thumb: string
+  bgMode?: BgMode
+  excluded?: boolean
 }
 
 /** Wallpaper rotation pool + cadence. Advancing copies the chosen file into
@@ -167,6 +171,8 @@ export interface RotationConfig {
   interval: 'reload' | 'hourly' | 'daily' | 'weekly'
   /** Index of the item currently active. */
   current: number
+  /** Unlike the cursor, this is cleared by a non-pool wallpaper upload. */
+  activeFile: string | null
   items: RotationItem[]
   /** ISO timestamp of the last automatic advance (drives daily/weekly cadence). */
   lastRotate: string | null
@@ -329,6 +335,9 @@ export interface ThemeStoreState {
   schemeOverride: SchemeOverride
   activeProfile: string | null
   metaRev: number
+  pair: PairState | null
+  themeBusy: boolean
+  themeRev: number
 }
 
 /** Props the slots host injects into the theme section. */
@@ -410,14 +419,21 @@ export interface ThemeSectionProps {
   /** Download a background video from a network URL and activate it. */
   setVideoFromUrl: (url: string) => Promise<boolean>
   /** Download the current theme (config + wallpaper data URL) as JSON. */
-  exportTheme: () => void
+  exportTheme: (single?: boolean) => Promise<boolean>
   /** Import a theme JSON: applies config + wallpaper and persists to disk. */
   importTheme: (file: File) => Promise<boolean>
+  mergeThemes: (light: File, dark: File) => Promise<boolean>
+  setPairMode: (patch: Partial<PairPolicy>) => Promise<boolean>
+  applyBatch: (targets: Variant[], patch: BatchPatch) => Promise<boolean>
+  setItemOptions: (files: string[], options: ItemOptions) => Promise<boolean>
+  setBgMode: (mode: BgMode) => void
+  themeError: () => string | null
   useStore: <T>(selector: (s: ThemeStoreState) => T) => T
 }
 
 /** The store's bound actions the slots host hands to sectionInject. */
 export interface BoundActions {
+  syncTheme: (pair: PairState | null, busy: boolean, rev: number) => void
   syncBg: (url: string | null, rev: number, backgroundType?: BackgroundType, generatedBg?: GeneratedBgParams | null, bgRev?: number, regenerateOnReload?: boolean) => void
   syncColor: (hsv: [number, number, number], rev: number) => void
   syncMeta: (profiles: ProfileEntry[], rotation: RotationConfig, schedule: ScheduleConfig, schemeOverride: SchemeOverride, activeProfile: string | null, rev: number) => void

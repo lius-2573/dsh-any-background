@@ -1,9 +1,10 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { ThemeSectionProps, ThemeStoreState, ProfileEntry, ScheduleConfig } from '../../types'
 import { BUILTIN_PRESETS } from '../../utils/presets'
 import { hslToRgb } from '../../utils/color'
-import { DownloadIcon, UploadIcon, CheckIcon, PlusIcon, SunIcon, MoonIcon, ClockIcon, EditIcon } from '../icons'
+import { CheckIcon, PlusIcon, SunIcon, MoonIcon, ClockIcon, EditIcon } from '../icons'
+import { ThemeFiles, type RunTheme } from '../ThemePair'
 import { profileStamp } from '../../utils/date'
 
 const hexOf = (color: [number, number, number] | null): string =>
@@ -20,29 +21,21 @@ function ProfileDot({ entry }: { entry: ProfileEntry }) {
   )
 }
 
-export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void }) {
-  const { t, exportTheme, importTheme, saveProfile, applyProfile, deleteProfile, renameProfile, duplicateProfile, applyPreset, setSchedule, useStore } = p
+export function ProfilePage({ p, notify, pair, run }: {
+  p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void; pair: ThemeStoreState['pair']; run: RunTheme
+}) {
+  const { t, saveProfile, applyProfile, deleteProfile, renameProfile, duplicateProfile, applyPreset, setSchedule, useStore } = p
   // Field-level subscriptions: profile list, active id and schedule are the only
   // store fields this page renders — full-state subscription would re-render
   // the whole profile list on every unrelated store write (color, wallpaper…).
   const profiles = useStore((s: ThemeStoreState) => s.profiles)
-  const schedule = useStore((s: ThemeStoreState) => s.schedule)
+  const schedule = useStore((s: ThemeStoreState) => s.pair ? null : s.schedule)
   const activeProfile = useStore((s: ThemeStoreState) => s.activeProfile)
-  const importRef = useRef<HTMLInputElement>(null)
   const [nameOpen, setNameOpen] = useState(false)
   const [nameVal, setNameVal] = useState('')
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [editId, setEditId] = useState<string | null>(null)
   const [editVal, setEditVal] = useState('')
-
-  const onImport = async (file: File) => {
-    try {
-      const ok = await importTheme(file)
-      notify(ok ? t('importDone') : t('importFail'), ok)
-    } catch {
-      notify(t('importFail'), false)
-    }
-  }
 
   const onSave = (): void => {
     const name = nameVal.trim()
@@ -92,6 +85,8 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
         <h2 className="dab-h1">{t('pageProfile')}</h2>
         <p className="dab-desc">{t('descProfile')}</p>
       </header>
+
+      <ThemeFiles p={p} pair={pair} run={run} />
 
       {/* Built-in presets */}
       <section className="dab-card dab-rise" style={{ '--d': 1 } as CSSProperties}>
@@ -178,8 +173,8 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
         )}
       </section>
 
-      {/* Day/night auto switch */}
-      <section className="dab-card dab-rise" style={{ '--d': 3 } as CSSProperties}>
+      {/* The legacy schedule only changes appearance profiles, not wallpaper. */}
+      {schedule && <section className="dab-card dab-rise" style={{ '--d': 3 } as CSSProperties}>
         <div className="dab-row-head">
           <div className="dab-swatch-title" style={{ marginBottom: 0 }}>{t('scheduleTitle')}</div>
           <button type="button" className={`dab-toggle${schedule.enabled ? ' is-on' : ''}`} role="switch" aria-checked={schedule.enabled}
@@ -229,34 +224,9 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
             </div>
           </div>
         </div>
-      </section>
+      </section>}
 
-      {/* Export / import */}
-      <div className="dab-profile-grid">
-        <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 4 } as CSSProperties}>
-          <div className="dab-profile-ico"><DownloadIcon size={17} /></div>
-          <div className="dab-profile-title">{t('exportCardTitle')}</div>
-          <div className="dab-profile-desc">{t('exportCardDesc')}</div>
-          <button type="button" className="dab-btn dab-btn-primary" onClick={() => { exportTheme(); notify(t('toastExportDone')) }}>
-            <DownloadIcon size={14} />{t('exportTheme')}
-          </button>
-        </section>
-
-        <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 5 } as CSSProperties}>
-          <div className="dab-profile-ico"><UploadIcon size={17} /></div>
-          <div className="dab-profile-title">{t('importCardTitle')}</div>
-          <div className="dab-profile-desc">{t('importCardDesc')}</div>
-          <button type="button" className="dab-btn" onClick={() => importRef.current?.click()}>
-            <UploadIcon size={14} />{t('importTheme')}
-          </button>
-          <input ref={importRef} type="file" accept="application/json,.json" style={{ display: 'none' }} onChange={e => {
-            const f = e.target.files?.[0]; if (!f) return
-            void onImport(f); e.target.value = ''
-          }} />
-        </section>
-      </div>
-
-      <footer className="dab-footer dab-rise" style={{ '--d': 6 } as CSSProperties}>
+      <footer className="dab-footer dab-rise" style={{ '--d': 4 } as CSSProperties}>
         <span className="dab-footer-mono">dsh-any-background</span>
         <span>{t('footerTag')}</span>
       </footer>
