@@ -11,7 +11,7 @@ export const ROTATION_MODES = [
   ['shuffle', 'rotShuffle'], ['order', 'rotOrder'],
 ] as const satisfies Options<RotationConfig['mode']>
 export const ROTATION_INTERVALS = [
-  ['reload', 'rotReload'], ['hourly', 'rotHourly'], ['daily', 'rotDaily'], ['weekly', 'rotWeekly'],
+  ['reload', 'rotReload'], ['halfHourly', 'rotHalfHourly'], ['hourly', 'rotHourly'], ['daily', 'rotDaily'], ['weekly', 'rotWeekly'],
 ] as const satisfies Options<RotationConfig['interval']>
 
 /** Empty means don't write this field, distinct from off or clear override. */

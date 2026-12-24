@@ -1,6 +1,8 @@
 import type { RpcResultLike, UploadOutcome, ThemeConfig, RotationItem } from './types'
 import type { PairState, ThemeEnvironment } from '../shared/themes'
-import { cfg, adoptConfig, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgDark, rWpImage } from './state'
+import { cfg, adoptConfig, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgDark, rWpImage, rActiveBgKey } from './state'
+import { settingsDiff, type SaveResult } from '../shared/settings-changes'
+import { applyBatchPatch, type BatchPatch } from '../shared/rotation'
 import { adoptHostInfo } from './host-compat/release'
 
 export const RPC_CHANNEL = '/dsh-any-background'
@@ -35,7 +37,11 @@ export function themeEnvironment(): ThemeEnvironment {
 }
 
 export function initRpc(call: (endpoint: string, payload: unknown) => Promise<RpcResultLike | undefined>): void {
-  rpcCallFn = (endpoint, payload) => call(endpoint, { scope, ...payload as object })
+  rpcCallFn = (endpoint, payload) => {
+    const result = call(endpoint, { scope, ...payload as object })
+    if (!mediaOperations.has(endpoint)) return result
+    return trackMedia(result, r => r?.ok === true && (r.value === true || r.value?.ok === true))
+  }
 }
 
 export async function rpcCall(method: string, payload: unknown): Promise<unknown> {
@@ -51,32 +57,108 @@ export async function rpcCall(method: string, payload: unknown): Promise<unknown
   }
 }
 
-// Slider drags fire dozens of events per second; coalesce writes to a trailing
-// debounce and flush the last pending write on pagehide so a quick close never
-// loses it.
+// A baseline belongs to ONE adoption, even if a later import or switch selects
+// the same side again. Never derive the diff from a new read: that would turn
+// remote-only changes into local edits in the opposite direction.
+interface Editor { base: ThemeConfig; revision: string; first: boolean; conflict: boolean }
+let editor: Editor | undefined
+let activity = 0
+let writing = 0
+let onChange: ((local: boolean, refresh: boolean) => void) | undefined
 const SAVE_DEBOUNCE_MS = 250
 let saveTimer: number | undefined
-
-/** Write the config and SURFACE a failed persist. The server answers
- *  `ok:true` with `value:false` when the DISK write failed — the transport
- *  succeeded, so `rpcCall` returns the boolean without a word and every caller
- *  used to assume the save had landed. Retry once after a beat (the common
- *  Windows cause is a transient EBUSY from an antivirus scan holding the
- *  file), then say it in the log so a "settings reverted" report has a trail. */
 let lastWrite = Promise.resolve(true)
-function writeNow(): Promise<boolean> {
-  const payload = { scope, config: structuredClone(cfg) }
+
+function changedElsewhere(): boolean { return editor?.conflict ?? false }
+export function announceChange(): void { onChange?.(true, false) }
+export function requestSync(): void { onChange?.(false, true) }
+
+const mediaOperations = new Set(['setWallpaper', 'setWallpaperUrl', 'setVideo', 'setVideoUrl', 'rotationAdd', 'rotationRemove', 'rotationSet', 'removeFont'].map(rpcEndpoint))
+async function trackMedia<T>(request: Promise<T>, accepted: (r: T) => boolean): Promise<T> {
+  activity++
+  writing++
+  try {
+    const result = await request
+    if (accepted(result)) announceChange()
+    return result
+  } finally { writing-- }
+}
+
+// The server already committed these values through a dedicated operation.
+// A subsequent edit (e.g. exclude a just-added image, undo a batch change)
+// must be compared against that result, not the last full boot snapshot.
+export function acceptPool(items: RotationItem[]): void {
+  if (editor) editor.base.rotation.items = structuredClone(items)
+}
+export function acceptBatch(patch: BatchPatch): void {
+  if (editor) editor.base = applyBatchPatch(editor.base, patch)
+}
+export function acceptFrame(color?: ThemeConfig['color']): void {
+  if (!editor) return
+  editor.base.bgState = { ...cfg.bgState }
+  if (color) editor.base.color = [...color]
+}
+
+/** An authenticated keepalive uses the same envelope and origin as normal
+ * RPC. Only the small, final slider patch needs to outlive this document. */
+async function sendEdits(payload: object, leaving: boolean): Promise<SaveResult | undefined> {
+  if (leaving) {
+    const method = rpcEndpoint('writeConfig')
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'flush', method, payload })
+    if (new Blob([body]).size < 60 * 1024) {
+      try {
+        const res = await fetch(`${RPC_CHANNEL}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true })
+        return (await res.json()).result?.value
+      } catch { return undefined }
+    }
+  }
+  return await rpcCall('writeConfig', payload) as SaveResult | undefined
+}
+
+export function writeNow(config = cfg, leaving = false): Promise<boolean> {
+  const owner = editor
+  // Also protects a new client connected to a pre-patch host: never send a
+  // patch to an old writeConfig which would treat it as an empty snapshot.
+  if (!owner?.revision || owner.conflict) return Promise.resolve(false)
+  const snapshot = structuredClone(config), token = scope, wallpaperKey = rActiveBgKey()
+  activity++
+  writing++
   lastWrite = lastWrite.then(async () => {
-    if (await rpcCall('writeConfig', payload) === true) return true
-    await new Promise(resolve => window.setTimeout(resolve, 1000))
-    if (await rpcCall('writeConfig', payload) === true) return true
+    if (owner !== editor || owner.conflict) return false
+    // Construct after the previous acknowledgement, not at enqueue time.
+    const edits = settingsDiff(owner.base, snapshot)
+    if (!edits.length && !owner.first) return true
+    const payload = { scope: token, revision: owner.revision, edits, wallpaperKey }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await new Promise(resolve => window.setTimeout(resolve, 1000))
+      if (owner !== editor) return false
+      const result = await sendEdits(payload, leaving)
+      if (owner !== editor) return false
+      if (result?.status === 'saved' && result.revision) {
+        owner.base = snapshot
+        owner.first = false
+        if (!result.refresh) owner.revision = result.revision
+        onChange?.(true, !!result.refresh)
+        return true
+      }
+      if (result?.status === 'conflict') {
+        owner.conflict = true
+        window.dispatchEvent(new Event('dsh-any-background:conflict'))
+        requestSync()
+        return false // a conflict is NOT a transient I/O error
+      }
+    }
     console.warn('dsh-any-background: the host could not persist the config — recent settings may be lost on reload')
     return false
-  })
+  }).catch(error => {
+    console.warn('dsh-any-background: settings write failed', error)
+    return false
+  }).finally(() => { writing-- })
   return lastWrite
 }
 
 export function saveConfig(): void {
+  activity++
   if (saveTimer !== undefined) window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => {
     saveTimer = undefined
@@ -84,14 +166,14 @@ export function saveConfig(): void {
   }, SAVE_DEBOUNCE_MS)
 }
 
-export function flushSave(): Promise<boolean> {
-  if (saveTimer === undefined) return lastWrite.then(ok => ok || writeNow())
+export function flushSave(leaving = false): Promise<boolean> {
+  if (saveTimer === undefined) return lastWrite.then(ok => ok || (!leaving && !changedElsewhere() && writeNow()))
   window.clearTimeout(saveTimer)
   saveTimer = undefined
-  return writeNow()
+  return writeNow(cfg, leaving)
 }
 
-/** Persist the current config immediately (import path — no debounce). */
+/** Commit pending edits immediately (no debounce). */
 export function persistConfig(): void {
   window.clearTimeout(saveTimer)
   saveTimer = undefined
@@ -100,6 +182,7 @@ export function persistConfig(): void {
 
 export interface StoredTheme {
   config: ThemeConfig
+  revision: string
   pair: PairState | null
   scope: string
   wallpaperUrl: string | null
@@ -119,6 +202,10 @@ export async function fetchTheme(method: 'read' | 'peek' | 'selectTheme', args: 
 
 /** Bind every media URL and future write to the same validated server slot. */
 export function adoptStoredTheme(d: StoredTheme): void {
+  activity++
+  window.clearTimeout(saveTimer)
+  saveTimer = undefined
+  lastWrite = Promise.resolve(true)
   adoptHostInfo(d.host)
   scope = d.scope ?? ''
   adoptConfig(d.config, d.pair ?? null)
@@ -128,6 +215,63 @@ export function adoptStoredTheme(d: StoredTheme): void {
   setWpVideoUrl(d.videoUrl ?? null, cfg.videoMime)
   fontServeUrl = d.fontUrl ?? null
   setWpUrl(cfg.backgroundType === 'image' ? rWpImage() : null)
+  editor = { base: structuredClone(cfg), revision: d.revision, first: d.firstRun, conflict: false }
+}
+
+/** Broadcast only invalidations; never put config, pictures or paths on a
+ * shared browser channel. Focus/pageshow also work across browser profiles.
+ * The server check is non-advancing and returns no payload if unchanged. */
+export function watchSettings(canAdopt: () => boolean, adopt: (data: StoredTheme) => Promise<void>): () => void {
+  let channel: BroadcastChannel | undefined
+  try { channel = new BroadcastChannel('dsh-any-background:updates') } catch { /* optional */ }
+  let active = true, syncing = false, timer: number | undefined
+  const queue = () => {
+    if (!active || timer !== undefined) return
+    timer = window.setTimeout(() => { timer = undefined; void sync() }, 100)
+  }
+  const busy = () => !canAdopt() || writing || saveTimer !== undefined
+  const sync = async () => {
+    if (syncing || busy()) { queue(); return }
+    const token = activity
+    syncing = true
+    try {
+      if (!await lastWrite && !changedElsewhere()) return // don't discard a failed save
+      const snapshot = await rpcCall('sync', { revision: changedElsewhere() ? undefined : editor?.revision, env: themeEnvironment() }) as StoredTheme | null | undefined
+      if (!active || !snapshot?.config) return
+      if (token !== activity || busy()) { queue(); return }
+      await adopt(snapshot)
+    } catch (error) {
+      console.warn('dsh-any-background: could not sync settings', error)
+    } finally { syncing = false }
+  }
+  const flush = () => { if (saveTimer !== undefined) void flushSave(true) }
+  const visibility = () => document.hidden ? flush() : queue()
+  const show = (e: PageTransitionEvent) => { if (e.persisted) queue() }
+  onChange = (local, refresh) => {
+    if (local) channel?.postMessage('changed')
+    if (refresh) queue()
+  }
+  if (channel) {
+    channel.onmessage = e => { if (e.data === 'changed') queue(); else if (e.data === 'opening') flush() }
+    channel.postMessage('opening')
+  }
+  window.addEventListener('focus', queue)
+  window.addEventListener('blur', flush)
+  window.addEventListener('pagehide', flush)
+  window.addEventListener('pageshow', show)
+  document.addEventListener('visibilitychange', visibility)
+  return () => {
+    active = false
+    window.clearTimeout(timer)
+    window.removeEventListener('focus', queue)
+    window.removeEventListener('blur', flush)
+    window.removeEventListener('pagehide', flush)
+    window.removeEventListener('pageshow', show)
+    document.removeEventListener('visibilitychange', visibility)
+    onChange = undefined
+    channel?.close()
+    flush()
+  }
 }
 
 /** Persist a wallpaper (null removes it); one-shot, no debounce. */
@@ -145,11 +289,11 @@ export async function persistVideo(dataUrl: string | null): Promise<boolean> {
 /** Download a wallpaper from a network URL and persist it into the local slot
  *  (the host replaces wallpaper.jpg). Returns the freshly stored serve URL on
  *  success, or the host's failure message. */
-export async function setWallpaperFromUrl(url: string): Promise<{ ok: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; error?: string }> {
+export async function setWallpaperFromUrl(url: string, daily = false): Promise<{ ok: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; refreshedAt?: string; error?: string }> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   let res: RpcResultLike | undefined
   try {
-    res = await rpcCallFn(rpcEndpoint('setWallpaperUrl'), { url })
+    res = await rpcCallFn(rpcEndpoint('setWallpaperUrl'), { url, refresh: daily ? editor?.revision : undefined })
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
   }
@@ -158,9 +302,9 @@ export async function setWallpaperFromUrl(url: string): Promise<{ ok: boolean; w
     const err = (res as { error?: { message?: string } }).error
     return { ok: false, error: err?.message ?? 'request failed' }
   }
-  const v = res.value as { ok?: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; error?: string }
+  const v = res.value as { ok?: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; refreshedAt?: string; error?: string }
   return v?.ok === true
-    ? { ok: true, wallpaperUrl: v.wallpaperUrl ?? null, wallpaperKey: typeof v.wallpaperKey === 'string' ? v.wallpaperKey : null }
+    ? { ok: true, wallpaperUrl: v.wallpaperUrl ?? null, wallpaperKey: typeof v.wallpaperKey === 'string' ? v.wallpaperKey : null, refreshedAt: v.refreshedAt }
     : { ok: false, error: v?.error ?? 'failed' }
 }
 
@@ -221,11 +365,11 @@ export function uploadRefusalText(o: UploadOutcome, t: (key: string) => string, 
  *  — no base64 inflation that would blow the RPC body limit on large clips). */
 export async function uploadVideo(blob: Blob, mime: string): Promise<UploadOutcome> {
   try {
-    const res = await fetch(mediaUrl(VIDEO_UPLOAD_URL), {
+    const res = await trackMedia(fetch(mediaUrl(VIDEO_UPLOAD_URL), {
       method: 'POST',
       headers: { 'Content-Type': mime || 'application/octet-stream' },
       body: blob,
-    })
+    }), r => r.ok)
     return res.ok ? { ok: true } : await refusedUpload(res)
   } catch (e) {
     console.warn('dsh-any-background: video upload failed', e)
@@ -237,11 +381,11 @@ export async function uploadVideo(blob: Blob, mime: string): Promise<UploadOutco
  *  original pixels preserved, zero base64 round-trips. */
 export async function uploadWallpaper(blob: Blob): Promise<UploadOutcome> {
   try {
-    const res = await fetch(mediaUrl(WALLPAPER_UPLOAD_URL), {
+    const res = await trackMedia(fetch(mediaUrl(WALLPAPER_UPLOAD_URL), {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'image/jpeg' },
       body: blob,
-    })
+    }), r => r.ok)
     if (!res.ok) return await refusedUpload(res)
     // The host also returns the content key of the bytes it just stored; the
     // caller uses it to restore that picture's framing (issue #42). A missing or
@@ -259,11 +403,11 @@ export async function uploadWallpaper(blob: Blob): Promise<UploadOutcome> {
  *  indistinguishable from a corrupt one). */
 export async function uploadFont(blob: Blob): Promise<UploadOutcome & { mime?: string }> {
   try {
-    const res = await fetch(FONT_UPLOAD_URL, {
+    const res = await trackMedia(fetch(FONT_UPLOAD_URL, {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'application/octet-stream' },
       body: blob,
-    })
+    }), r => r.ok)
     if (!res.ok) return await refusedUpload(res)
     const data = await res.json().catch(() => null) as { mime?: string } | null
     return { ok: true, mime: typeof data?.mime === 'string' ? data.mime : 'font/ttf' }
@@ -305,7 +449,7 @@ export async function rotationAdd(dataUrl: string, thumb: string): Promise<Rotat
 export async function rotationRemove(index: number): Promise<RotationAddResult> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
-    const res = await rpcCallFn(rpcEndpoint('rotationRemove'), { index })
+    const res = await rpcCallFn(rpcEndpoint('rotationRemove'), { index, file: cfg.rotation.items[index]?.file })
     if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as RotationAddResult
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {
@@ -315,10 +459,10 @@ export async function rotationRemove(index: number): Promise<RotationAddResult> 
 
 /** Activate a rotation item: the server copies its bytes into the wallpaper
  *  slot and returns the serve URL for immediate display. */
-export async function rotationActivate(index: number): Promise<{ ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; error?: string }> {
+export async function rotationActivate(index: number, auto: boolean, due: boolean): Promise<{ ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; lastRotate?: string; error?: string }> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
-    const res = await rpcCallFn(rpcEndpoint('rotationSet'), { index })
+    const res = await rpcCallFn(rpcEndpoint('rotationSet'), { index, file: cfg.rotation.items[index]?.file, auto, due, lastRotate: cfg.rotation.lastRotate })
     if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; error?: string }
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {

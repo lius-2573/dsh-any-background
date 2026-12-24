@@ -14,11 +14,12 @@
 import assert from 'node:assert/strict'
 import {
   cfg, adoptBgStateFor, seedBgStateFor, rememberBgState, adoptConfig, currentAppearance, applyAppearance,
-  rBgMode, rScheme, rColorScheme, setBgDark,
+  rBgMode, rScheme, rColorScheme, setBgDark, setPickedColor,
 } from '../src/client/state.ts'
 import { profileStamp } from '../src/client/utils/date.ts'
 import { normalizeTaskHighlight } from '../src/shared/task-highlight.ts'
 import { normalizePolicy, resolveVariant } from '../src/shared/themes.ts'
+import { mergeSettings, settingsDiff } from '../src/shared/settings-changes.ts'
 import {
   applyBatchPatch, effectiveBgMode, itemOptions, patchItems, pickNextRotationIndex, rotationAdvancesLive, rotationDue,
 } from '../src/shared/rotation.ts'
@@ -42,6 +43,35 @@ assert.deepEqual(cfg.profiles[0].config.taskHighlight, { color: null, noticeColo
 assert.deepEqual(cfg.profiles[1].config.taskHighlight, { color: '#112233', noticeColor: null, opacity: 0 })
 assert.deepEqual(normalizeTaskHighlight({ color: '#abc', opacity: 0.6 }),
   { color: '#aabbcc', noticeColor: null, opacity: 0.6 }, 'legacy highlight settings retain color and strength')
+
+// Same baseline, independent editors. Exercise the actual wire shape:
+// clearing a property drops `after` from JSON; null is a real setting value.
+{
+  const initial = structuredClone(cfg)
+  initial.rotation.items = [{ file: 'first.png', thumb: '' }, { file: 'second.png', thumb: '', excluded: true, bgMode: 'fit' }]
+  initial.color = [120, 0.25, 0.5]
+  const a = structuredClone(initial), b = structuredClone(initial)
+  a.rotation.items.shift()
+  a.rotation.items[0].color = [17, 0.2, 0.5]
+  a.profiles[0].name = 'renamed on A'
+  a.strokes.sidebar.width = 2
+  b.color = null
+  b.profiles[1].name = 'renamed on B'
+  b.strokes.sidebar.color = 'gray'
+  b.rotation.items = patchItems(b.rotation.items, ['second.png'], { bgMode: null, excluded: false })
+  const changes = JSON.parse(JSON.stringify(settingsDiff(initial, b)))
+  const result = mergeSettings(a, changes)
+  assert.deepEqual(result.rotation.items, [{ file: 'second.png', thumb: '', color: [17, 0.2, 0.5] }])
+  assert.deepEqual(result.profiles.map(p => p.name), ['renamed on A', 'renamed on B'])
+  assert.equal(result.color, null)
+  assert.equal(result.strokes.sidebar.width, 2)
+  assert.equal(result.strokes.sidebar.color, 'gray')
+  assert.deepEqual(mergeSettings(result, changes), result, 'duplicate delivery is idempotent')
+  assert.equal(a.rotation.items[0].excluded, true, 'no mutation of cached host config')
+  a.profiles.pop()
+  assert.equal(mergeSettings(a, changes), null, 'rename cannot recreate a deleted profile')
+  assert.equal(mergeSettings(a, [{ key: 'item:first.png:bgMode', after: 'tile' }]), null)
+}
 
 const A = 'aaaaaaaaaaaaaaaa'
 const B = 'bbbbbbbbbbbbbbbb'
@@ -123,6 +153,12 @@ const skip = { excluded: true }
 assert.equal(rotationDue(rotation), true)
 assert.equal(rotationAdvancesLive(rotation), false, 'reload remains read-only, not a live timer cadence')
 assert.equal(rotationDue({ ...rotation, enabled: false }), false)
+const halfHour = { ...rotation, interval: 'halfHourly', lastRotate: '2026-01-01T10:29:45.000Z' }
+assert.equal(rotationAdvancesLive(halfHour), true)
+assert.equal(rotationDue(halfHour, new Date('2026-01-01T10:59:44.999Z')), false)
+assert.equal(rotationDue(halfHour, new Date('2026-01-01T10:59:45.000Z')), true)
+assert.equal(rotationDue({ ...halfHour, items: [skip] }), false)
+assert.equal(applyBatchPatch({ rotation }, { interval: 'halfHourly' }).rotation.interval, 'halfHourly')
 assert.equal(pickNextRotationIndex(rotation), 1)
 assert.equal(pickNextRotationIndex({ ...rotation, items: [0, 'one'] }), 1, 'legacy items stay eligible')
 for (const mode of ['order', 'shuffle']) {
@@ -147,7 +183,8 @@ for (const [current, expected] of [[2, [0, 3, 6]], [1, [0, 2, 3, 6]]]) {
     'each alternative has equal weight even when the cursor itself is excluded')
 }
 
-for (const raw of [null, 1, {}, { bgMode: 'zoom', excluded: 'true' }, { bgMode: null, excluded: false }]) {
+for (const raw of [null, 1, {}, { bgMode: 'zoom', excluded: 'true' }, { bgMode: null, excluded: false },
+  { color: [90, NaN, 1] }, { color: [361, 0.5, 0.6] }, { color: [20, 1, -1] }, { color: [90, 0.4] }]) {
   assert.deepEqual(itemOptions(raw), {}, 'no default or invalid option keys in stored pool items')
 }
 for (const bgMode of ['fit', 'fill', 'tile', 'center', 'stretch']) {
@@ -211,6 +248,20 @@ assert.equal(rBgMode(), 'tile')
 assert.equal(cfg.rotation.current, 1)
 assert.deepEqual(cfg.rotation.items[1], { file: 'b.png', thumb: '' })
 assert.equal('rotation' in currentAppearance(), false)
+const full = Array.from({ length: 40 }, (_, i) => ({ file: `${i}.webp`, color: [i, 0.2, 0.15] }))
+adoptConfig({ rotation: { ...halfHour, items: full, current: 39, activeFile: '39.webp' } })
+assert.equal(cfg.rotation.interval, 'halfHourly')
+assert.equal(cfg.rotation.items.length, 40)
+assert.equal(cfg.rotation.activeFile, '39.webp')
+assert.deepEqual(cfg.rotation.items[39].color, full[39].color)
+assert.notEqual(cfg.rotation.items[39].color, full[39].color)
+setPickedColor([245, 0.31, 0.16])
+assert.deepEqual(cfg.rotation.items[39].color, cfg.color)
+assert.deepEqual(cfg.rotation.items[0].color, full[0].color)
+assert.equal(pickNextRotationIndex(cfg.rotation), 0)
+adoptConfig({ rotation: { items: [{ file: 'a.png' }], activeFile: 'a.png' } })
+setPickedColor([245, 0.31, 0.16])
+assert.equal(cfg.rotation.items[0].color, undefined, 'ordinary wallpaper colors remain automatic')
 adoptConfig({ rotation: { activeFile: '../other.png' } })
 assert.equal(cfg.rotation.activeFile, null)
 assert.equal(rBgMode(), 'fit')

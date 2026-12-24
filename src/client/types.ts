@@ -1,6 +1,7 @@
 import type { TaskHighlight } from '../shared/task-highlight'
 import type { PairPolicy, PairState, Variant } from '../shared/themes'
-import type { BatchPatch, BgMode, ItemOptions } from '../shared/rotation'
+import type { BatchPatch, BgMode, ItemOptions, RotationInterval, RotationItem } from '../shared/rotation'
+export type { RotationItem } from '../shared/rotation'
 
 export interface ThemeSnapshot {
   preference: string; revision: number
@@ -155,20 +156,12 @@ export interface ProfileEntry {
   config: ProfileAppearance
 }
 
-/** One candidate wallpaper in the rotation pool (server-side file + thumbnail). */
-export interface RotationItem {
-  file: string
-  thumb: string
-  bgMode?: BgMode
-  excluded?: boolean
-}
-
 /** Wallpaper rotation pool + cadence. Advancing copies the chosen file into
  *  the active wallpaper slot, so the rest of the pipeline is untouched. */
 export interface RotationConfig {
   enabled: boolean
   mode: 'shuffle' | 'order'
-  interval: 'reload' | 'hourly' | 'daily' | 'weekly'
+  interval: RotationInterval
   /** Index of the item currently active. */
   current: number
   /** Unlike the cursor, this is cleared by a non-pool wallpaper upload. */

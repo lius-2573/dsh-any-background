@@ -96,6 +96,14 @@ async function rpc(method, payload) {
 const configFile = join(home, '.dsh-any-background-data', 'theme-config.json')
 const onDisk = () => JSON.parse(readFileSync(configFile, 'utf8'))
 
+// These sanitizer fixtures intentionally replace a complete snapshot. Unlike
+// normal editor deltas that operation needs an exact revision match.
+async function replaceConfig({ scope, config }) {
+  const { revision } = await rpc('peek', { scope, side: scope?.split('-').pop() })
+  const result = await rpc('writeConfig', { scope, config, revision })
+  assert.equal(result.status, 'saved', 'revision-checked fixture write')
+}
+
 try {
   if (legacy || directAdmission) {
     for (const route of [RPC_PATH, '/dsh-any-background/wallpaper/upload', '/dsh-any-background/video/upload', '/dsh-any-background/font/upload', '/dsh-any-background/theme/upload']) {
@@ -129,7 +137,7 @@ try {
   assert.equal(first.wallpaperKey, null, 'default read: no wallpaper content key')
 
   // 2. Values written through the RPC survive the sanitizer, on disk and on read.
-  await rpc('writeConfig', {
+  await replaceConfig({
     config: {
       blurs: { headerBar: 42, header: 44 },
       headerBarOpacity: 0.77,
@@ -188,7 +196,7 @@ try {
 
   // 4. A value the host half does not know collapses to the default rather than
   //    reaching the browser half, where `rCaptionInk` would have to guess again.
-  await rpc('writeConfig', { config: { captionInk: 'hot-pink' } })
+  await replaceConfig({ config: { captionInk: 'hot-pink' } })
   assert.equal(onDisk().captionInk, 'auto', 'disk: an unknown captionInk falls back to auto')
   for (const [raw, expected] of [
     [{ color: 'red;display:none', noticeColor: 'var(--x)', opacity: '0' }, { color: null, noticeColor: null, opacity: 0.32 }],
@@ -196,18 +204,18 @@ try {
     [{ color: '#000000', opacity: -1 }, { color: '#000000', noticeColor: null, opacity: 0 }],
     [null, { color: null, noticeColor: null, opacity: 0.32 }],
   ]) {
-    await rpc('writeConfig', { config: { taskHighlight: raw, profiles: [{ id: 'highlight', config: { taskHighlight: raw } }] } })
+    await replaceConfig({ config: { taskHighlight: raw, profiles: [{ id: 'highlight', config: { taskHighlight: raw } }] } })
     assert.deepEqual(onDisk().taskHighlight, expected, 'disk: invalid highlight normalized')
     assert.deepEqual(onDisk().profiles[0].config.taskHighlight, expected, 'disk: invalid profile highlight normalized')
   }
   //    A boolean switch gets the same treatment: a string is not "truthy means on",
   //    it is an unknown value, and the pin must not silently switch itself off
   //    because some editor wrote `"false"` with quotes.
-  await rpc('writeConfig', { config: { protectThirdParty: 'yes' } })
+  await replaceConfig({ config: { protectThirdParty: 'yes' } })
   assert.equal(onDisk().protectThirdParty, true, 'disk: a non-boolean protectThirdParty falls back to true')
   //    The per-picture framing map is content-keyed: a non-hex key or an entry
   //    with no intrinsic size is noise, not a frame, and must not reach the disk.
-  await rpc('writeConfig', { config: { bgStates: {
+  await replaceConfig({ config: { bgStates: {
     'not-a-hash': { zoom: 2, x: 0, y: 0, iw: 10, ih: 10 },
     'abcdef0123456789': { zoom: 2, x: 0, y: 0, iw: 0, ih: 0 },
   } } })
@@ -224,47 +232,58 @@ try {
   assert.notEqual(add2.items[0].file, add2.items[1].file, 'rotationAdd: same-ms adds must not collide on one file name')
   assert.match(add2.items[1].file, /^wp-[\w-]+\.png$/i, 'rotationAdd: server-generated name shape')
 
-  const activated = await rpc('rotationSet', { index: 1 })
+  const activated = await rpc('rotationSet', { index: 1, file: add2.items[1].file })
   assert.equal(activated.wallpaperUrl, '/dsh-any-background/wallpaper', 'rotationSet: serve URL returned')
   // Issue #42: the response must identify the picture by CONTENT, because the
   // serve URL and the slot file name are the same for every pool item.
   assert.match(activated.wallpaperKey, /^[0-9a-f]{16}$/, 'rotationSet: content key returned')
   assert.equal(onDisk().rotation.current, 1, 'rotationSet: cursor persisted server-side')
 
-  const removed = await rpc('rotationRemove', { index: 0 })
+  const beforeRemove = await rpc('peek', {})
+  const removed = await rpc('rotationRemove', { index: 0, file: add2.items[0].file })
   assert.equal(removed.items.length, 1, 'rotationRemove: one item left')
   assert.ok(onDisk().rotation.current <= removed.items.length - 1, 'rotationRemove: cursor stays in range')
+  const stalePick = { index: 0, file: add2.items[0].file }
+  for (const method of ['rotationSet', 'rotationRemove']) {
+    assert.equal((await rpc(method, stalePick)).ok, false, `${method} cannot target a different file by stale index`)
+  }
+  assert.equal((await rpc('writeConfig', { config: beforeRemove.config })).status, 'conflict', 'unversioned old clients cannot revive removed files')
+  assert.equal((await rpc('writeConfig', beforeRemove)).status, 'conflict', 'stale full snapshot blocked')
+  assert.equal((await rpc('writeConfig', { revision: beforeRemove.revision, edits: [
+    { key: `item:${stalePick.file}:excluded`, after: true },
+  ] })).status, 'conflict', 'old pool edit cannot bring back a deleted file')
+  assert.deepEqual(onDisk().rotation.items, removed.items)
 
   // 5b. Server-side advance inside `read`: a due pool advances the cursor and
   //     persists the new state — the shared cadence math (src/shared/rotation.ts)
   //     exercised end-to-end through the real handler.
   const extra = await rpc('rotationAdd', { dataUrl: PNG_1PX, thumb: PNG_1PX })
   assert.equal(extra.items.length, 2, 'rotationAdd: pool re-filled to two items')
-  await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'daily', current: 0, items: extra.items, lastRotate: '2020-01-01T00:00:00.000Z' } } })
-  const advanced = await rpc('read', {})
-  assert.equal(advanced.rotated, true, 'read: a due rotation reports rotated')
+  await replaceConfig({ config: { rotation: { enabled: true, mode: 'order', interval: 'daily', current: 0, items: extra.items, lastRotate: '2020-01-01T00:00:00.000Z' } } })
+  const reads = await Promise.all([rpc('read', {}), rpc('read', {})])
+  assert.equal(reads.filter(r => r.rotated).length, 1, 'two simultaneous reads consume the same deadline only once')
   assert.equal(onDisk().rotation.current, 1, 'read: advanced cursor persisted')
   assert.notEqual(onDisk().rotation.lastRotate, '2020-01-01T00:00:00.000Z', 'read: lastRotate refreshed')
   // And the steady state: a lastRotate from today must not advance again.
-  await rpc('writeConfig', { config: { rotation: { ...onDisk().rotation, lastRotate: new Date().toISOString() } } })
+  await replaceConfig({ config: { rotation: { ...onDisk().rotation, lastRotate: new Date().toISOString() } } })
   const steady = await rpc('read', {})
   assert.equal(steady.rotated, false, 'read: a fresh lastRotate is not due again')
 
   // 5c. The 'hourly' cadence survives the sanitizer; an unknown interval still
   //     collapses to 'daily'.
-  await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'hourly', current: 0, items: [], lastRotate: null } } })
+  await replaceConfig({ config: { rotation: { enabled: true, mode: 'order', interval: 'hourly', current: 0, items: [], lastRotate: null } } })
   assert.equal(onDisk().rotation.interval, 'hourly', 'writeConfig: hourly interval persists')
-  await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'minute', current: 0, items: [], lastRotate: null } } })
+  await replaceConfig({ config: { rotation: { enabled: true, mode: 'order', interval: 'minute', current: 0, items: [], lastRotate: null } } })
   assert.equal(onDisk().rotation.interval, 'daily', 'writeConfig: unknown interval falls back to daily')
 
   // 5d. rotationRestore rebuilds the pool wholesale: bytes land under the
   //     exported names, the config list matches, and activation works.
-  const restored = await rpc('rotationRestore', { items: [{ file: 'wp-export-test.png', thumb: '', dataUrl: PNG_1PX }] })
+  const restored = await rpc('rotationRestore', { revision: (await rpc('peek', {})).revision, items: [{ file: 'wp-export-test.png', thumb: '', dataUrl: PNG_1PX }] })
   assert.equal(restored.ok, true, 'rotationRestore: ok')
   assert.equal(restored.items.length, 1, 'rotationRestore: item list rebuilt')
   assert.ok(existsSync(join(home, '.dsh-any-background-data', 'rotation', 'wp-export-test.png')), 'rotationRestore: file written under the exported name')
   assert.equal(onDisk().rotation.items[0].file, 'wp-export-test.png', 'rotationRestore: config points at the restored file')
-  const activatedRestored = await rpc('rotationSet', { index: 0 })
+  const activatedRestored = await rpc('rotationSet', { index: 0, file: 'wp-export-test.png' })
   assert.equal(activatedRestored.wallpaperUrl, '/dsh-any-background/wallpaper', 'rotationSet: a restored item activates')
 
   // And the name fence: a traversal-shaped name is refused at the handler
@@ -282,11 +301,11 @@ try {
   //     a stored value survives the sanitizer (a key only the client declared
   //     would be dropped here with an "ignoring unknown config field" warning,
   //     which the drift check above would catch).
-  await rpc('writeConfig', { config: { urlRefresh: { enabled: true, url: 'https://example.com/daily.jpg', last: '2020-01-01T00:00:00.000Z' } } })
+  await replaceConfig({ config: { urlRefresh: { enabled: true, url: 'https://example.com/daily.jpg', last: '2020-01-01T00:00:00.000Z' } } })
   assert.deepEqual(onDisk().urlRefresh, { enabled: true, url: 'https://example.com/daily.jpg', last: '2020-01-01T00:00:00.000Z' }, 'writeConfig: urlRefresh persists')
-  await rpc('writeConfig', { config: { urlRefresh: { enabled: true, url: 'javascript:alert(1)', last: 42 } } })
+  await replaceConfig({ config: { urlRefresh: { enabled: true, url: 'javascript:alert(1)', last: 42 } } })
   assert.deepEqual(onDisk().urlRefresh, { enabled: true, url: '', last: null }, 'writeConfig: non-http url and non-string last collapse to defaults')
-  await rpc('writeConfig', { config: { urlRefresh: null } })
+  await replaceConfig({ config: { urlRefresh: null } })
   assert.deepEqual(onDisk().urlRefresh, { enabled: false, url: '', last: null }, 'writeConfig: absent urlRefresh normalizes to defaults')
 
   // 6. The wallpaper upload route refuses a body whose bytes are not an image
@@ -394,7 +413,7 @@ try {
     assert.equal(config.rotation.items[0].bgMode, 'center')
     assert.equal(config.rotation.items[0].excluded, true)
   }
-  await rpc('rotationSet', { scope, index: 0 })
+  await rpc('rotationSet', { scope, index: 0, file: 'same.png' })
   assert.equal(onDisk().themes.dark.rotation.activeFile, 'same.png', 'excluded images are manually selectable')
   const uploaded = await fetch(`${base}/wallpaper/upload?scope=${scope}`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: png })
   assert.equal(uploaded.status, 200)
@@ -402,14 +421,63 @@ try {
   const timed = await rpc('selectTheme', { scope, patch: { mode: 'time', dayStart: '22:00', nightStart: '06:00' }, env: { minutes: 720 } })
   assert.equal(timed.pair.active, 'dark')
   assert.equal((await rpc('read', { env: { minutes: 0 } })).pair.active, 'light')
-  await Promise.all([light.scope, scope].map((token, i) => rpc('writeConfig', { scope: token, config: { blur: i + 5, rotation: { activeFile: 'missing.png' } } })))
+  await Promise.all([light.scope, scope].map((token, i) => replaceConfig({ scope: token, config: { blur: i + 5, rotation: { activeFile: 'missing.png' } } })))
   assert.equal(onDisk().themes.light.blur, 5)
   assert.equal(onDisk().themes.dark.blur, 6)
   assert.equal(onDisk().themes.dark.rotation.activeFile, null)
-  const solo = await (await uploadThemes(scope, { policy: null, themes: { single: { config: { color: [1, 0, 0] }, imageBytes: 0, videoBytes: 0, poolBytes: [] } } }, [])).json()
+
+  // Same scope, same initial snapshot: independent edits commute even when
+  // both address the same nested map. Failed or repeated saves are atomic.
+  const basePage = await rpc('peek', { scope, side: 'dark' })
+  const { revision, config } = basePage
+  const edit = (...edits) => rpc('writeConfig', { scope, revision, edits })
+  const sidebar = { key: 'blurs.sidebar', before: config.blurs.sidebar, after: 16 }
+  const input = { key: 'blurs.input', before: config.blurs.input, after: 21 }
+  const concurrent = await Promise.all([edit(sidebar), edit(input), rpc('rotationAdd', { scope, dataUrl: PNG_1PX }), rpc('rotationAdd', { scope, dataUrl: PNG_1PX })])
+  assert.deepEqual(concurrent.slice(0, 2).map(x => x.status), ['saved', 'saved'])
+  assert.deepEqual(concurrent.slice(2).map(x => x.ok), [true, true])
+  const afterBoth = onDisk().themes.dark
+  assert.equal(afterBoth.blurs.sidebar, 16)
+  assert.equal(afterBoth.blurs.input, 21)
+  assert.equal(afterBoth.rotation.items.length, 2)
+  assert.equal((await edit(sidebar)).status, 'saved', 'lost acknowledgement can be retried')
+  assert.equal((await edit({ key: 'blur', before: 6, after: 12 }, { ...input, after: 36 })).status, 'conflict')
+  assert.deepEqual(onDisk().themes.dark, afterBoth, 'a conflict must not partially apply the other fields')
+  assert.equal((await edit({ key: 'rotation.items', before: [], after: [] })).status, 'conflict')
+  assert.equal((await edit({ key: '__proto__', after: { polluted: true } })).status, 'conflict')
+  const fresh = await rpc('sync', { scope, revision, env: { minutes: 720 } })
+  assert.deepEqual(fresh.config, afterBoth)
+  assert.equal(await rpc('sync', { scope, revision: fresh.revision, env: { minutes: 720 } }), null, 'unchanged sync is cheap')
+  const emptyTheme = { policy: null, themes: { single: { config: { color: [1, 0, 0] }, imageBytes: 0, videoBytes: 0, poolBytes: [] } } }
+  const solo = await (await uploadThemes(scope, emptyTheme, [])).json()
+  assert.equal((await edit(input)).status, 'conflict', 'an imported library invalidates an old queued write')
+  assert.equal((await rpc('sync', { scope, revision })).scope, solo.scope, 'non-advancing refresh recovers across imports')
   assert.equal(solo.pair, null, 'single imports leave pair mode')
   assert.equal((await uploadThemes(scope, header, bytes)).status, 409, 'stale generation cannot overwrite newer import')
+  // A full pair must survive upload and reload with its final item and color.
+  const fullSide = (hue, length = 40) => ({
+    config: { rotation: { enabled: true, mode: 'order', interval: 'halfHourly', current: 38, activeFile: '38.png',
+      lastRotate: new Date(Date.now() - 1_801_000).toISOString(),
+      items: Array.from({ length }, (_, i) => ({ file: `${i}.png`, color: [hue + i, 0.3, 0.15] })) } },
+    imageBytes: png.length, videoBytes: 0, poolBytes: Array(length).fill(png.length),
+  })
+  const many = { policy: { mode: 'system' }, themes: { light: fullSide(10), dark: fullSide(200) } }
+  const fullPair = await (await uploadThemes(solo.scope, many, Array(82).fill(png))).json()
+  const halfHour = await rpc('read', { env: { dark: true } })
+  assert.equal(halfHour.rotated, true)
+  assert.equal(halfHour.config.rotation.activeFile, '39.png')
+  assert.equal(halfHour.config.rotation.interval, 'halfHourly')
+  assert.deepEqual(halfHour.config.color, [239, 0.3, 0.15])
+  assert.equal(onDisk().themes.light.rotation.current, 38)
+  assert.equal((await rpc('read', { env: { dark: true } })).rotated, false)
+  assert.equal((await rpc('rotationSet', { scope: fullPair.scope, index: 31, file: '31.png' })).ok, true)
+  assert.deepEqual(onDisk().themes.dark.color, [231, 0.3, 0.15])
+  const intact = onDisk()
+  many.themes.dark = fullSide(200, 41)
+  assert.equal((await uploadThemes(fullPair.scope, many, Array(83).fill(png))).status, 400)
+  assert.deepEqual(onDisk(), intact, 'reject overflow without truncating either side')
   if (process.argv.includes('--browser')) {
+    assert.equal((await uploadThemes(fullPair.scope, emptyTheme, [])).status, 200)
     const { checkThemeUi } = await import('./theme-browser-check.mjs')
     await checkThemeUi({ origin: `http://127.0.0.1:${port}`, onDisk })
   }

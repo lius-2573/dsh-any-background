@@ -14,6 +14,7 @@
  */
 import { access, copyFile, mkdir, open, readdir, readFile, writeFile, rm, rename, stat } from 'node:fs/promises'
 import { randomUUID, createHash } from 'node:crypto'
+import { join } from 'node:path'
 import { DEFAULT_TASK_HIGHLIGHT, normalizeTaskHighlight } from './shared/task-highlight.ts'
 import type { TaskHighlight } from './shared/task-highlight.ts'
 import { createReadStream, createWriteStream } from 'node:fs'
@@ -21,9 +22,10 @@ import { Readable } from 'node:stream'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveHostInfo, type HostInfo } from './host-compat/detect'
 import { UNKNOWN_HOST_INFO } from './host-compat/channel'
-import { rotationDue, pickNextRotationIndex, itemOptions, applyBatchPatch, type BgMode, type BatchPatch } from './shared/rotation'
+import { rotationDue, pickNextRotationIndex, itemOptions, applyBatchPatch, MAX_ROTATION_ITEMS, isRotationInterval, type RotationInterval, type RotationItem, type BgMode, type BatchPatch } from './shared/rotation'
 import { normalizePolicy, resolveVariant, themeSides, type PairPolicy, type ThemeEnvironment, type ThemeSide } from './shared/themes'
 import { ImportError, stageImport } from './theme-import'
+import { mergeSettings, type SettingEdit, type SaveResult } from './shared/settings-changes'
 
 export const name = 'dsh-any-background'
 export const inject = ['connection', 'webServer']
@@ -154,11 +156,10 @@ interface ProfileAppearance {
   headerBarOpacity: number
 }
 interface ProfileEntry { id: string; name: string; createdAt: string; config: ProfileAppearance }
-interface RotationItem { file: string; thumb: string; bgMode?: BgMode; excluded?: boolean }
 interface RotationConfig {
   enabled: boolean
   mode: 'shuffle' | 'order'
-  interval: 'reload' | 'hourly' | 'daily' | 'weekly'
+  interval: RotationInterval
   current: number
   activeFile: string | null
   items: RotationItem[]
@@ -225,7 +226,7 @@ export interface ThemeConfig {
    *  'black'. The host half only stores and whitelists it (an unlisted key is dropped
    *  at write time, which is exactly how「标题栏」lost its settings in 0.3.7); the
    *  browser half reads it through `rCaptionInk`. */
-  captionInk: string
+  captionInk: 'auto' | 'theme' | 'white' | 'black'
   /** Whether the third-party compatibility pins stay active (see the browser half's
    *  `third-party.ts`): a surface that fills from a token this plugin fades — another
    *  plugin's, not the host's — gets pinned back to a legible density. Like
@@ -366,8 +367,7 @@ async function findVideoFile(slot: Slot): Promise<{ path: string; mime: string |
       // resolves by name instead of serving the file as an octet stream.
       const mime = mimeForVideoFile(name)
       if (mime !== null) {
-        const fresh = await readConfig(slot)
-        if (fresh.videoMime !== mime) await writeConfig(slot, { ...fresh, videoMime: mime })
+        await updateSlot(slot, fresh => { fresh.videoMime ??= mime })
         return { path: p, mime }
       }
     }
@@ -431,7 +431,7 @@ function normalizeBgState(s: Partial<BgState>): BgState {
   }
 }
 
-/** Cap on remembered per-picture framings. The rotation pool allows 30 items and
+/** Cap on remembered per-picture framings. The rotation pool allows 40 items and
  *  bots/humans can upload more over a session, so this is a memory bound, not a
  *  promise that every current picture fits. Oldest-first eviction keeps the pool a
  *  user actually rotates most in range (insertion order is JSON order). */
@@ -575,7 +575,6 @@ function normalizeGeneratedBg(p: GeneratedBgParams): GeneratedBgParams | null {
 
 // ── Profiles / rotation / schedule normalization ──────────────────────────────
 const MAX_PROFILES = 20
-const MAX_ROTATION_ITEMS = 30
 const MAX_THUMB_BYTES = 64 * 1024
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
@@ -656,7 +655,7 @@ function normalizeRotation(raw: unknown): RotationConfig {
   return {
     enabled: r.enabled === true,
     mode: r.mode === 'order' ? 'order' : 'shuffle',
-    interval: r.interval === 'reload' || r.interval === 'hourly' || r.interval === 'weekly' ? r.interval : 'daily',
+    interval: isRotationInterval(r.interval) ? r.interval : 'daily',
     current: Math.floor(clamp(r.current, 0, Math.max(0, items.length - 1), 0)),
     activeFile: items.find(it => it.file === r.activeFile)?.file ?? null,
     items,
@@ -707,7 +706,7 @@ async function ensureDir(): Promise<void> {
 // the read RPC all resolve their slot through readConfig, and a Range seek on
 // a looping video otherwise re-reads and re-parses the JSON on every request.
 // Invalidation is mtime-driven, plus an explicit drop in writeConfig below.
-let configCacheKey: { mtimeMs: number; size: number } | null = null
+let configCacheKey: { mtimeMs: number; size: number; ino: number } | null = null
 let configCacheValue: Library | null = null
 
 function dropConfigCache(): void {
@@ -743,23 +742,19 @@ async function readLibrary(): Promise<Library> {
   // "no config, first run" and write the defaults over it, which is exactly the
   // silent settings wipe the atomic write above exists to prevent.
   let text: string
-  let key: { mtimeMs: number; size: number }
+  let key: NonNullable<typeof configCacheKey>
   try {
     const st = await stat(file)
-    key = { mtimeMs: st.mtimeMs, size: st.size }
+    key = { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino }
     if (configCacheKey !== null && configCacheValue !== null
-      && configCacheKey.mtimeMs === key.mtimeMs && configCacheKey.size === key.size) {
+      && configCacheKey.mtimeMs === key.mtimeMs && configCacheKey.size === key.size && configCacheKey.ino === key.ino) {
       return configCacheValue
     }
     text = await readFile(file, 'utf8')
-  } catch {
-    // Absent or momentarily unreadable: serve the defaults and leave whatever
-    // is on disk untouched (a file that exists also keeps `firstRun` false, so
-    // nothing overwrites it either). structuredClone, not a spread: callers
-    // mutate the returned object's nested arrays (rotation add/remove), and a
-    // shallow copy shares those arrays with DEFAULT_CONFIG itself — the
-    // module-level defaults would then carry ghost pool items forever.
+  } catch (error) {
+    // A temporary read failure must never become the base for a write.
     dropConfigCache()
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return legacyLibrary(structuredClone(DEFAULT_CONFIG))
   }
   try {
@@ -826,7 +821,7 @@ async function writeLibrary(doc: Library): Promise<boolean> {
   await ensureDir()
   // Neither a failed write nor a read racing the rename may poison the cache.
   dropConfigCache()
-  const tmp = `${configPath()}.tmp`
+  const tmp = `${configPath()}.${randomUUID()}.tmp`
   try {
     // Leave existing single-theme installations in the original flat format.
     await writeFile(tmp, JSON.stringify(doc.id ? doc : doc.themes.single, null, 2), 'utf8')
@@ -846,10 +841,13 @@ async function writeLibrary(doc: Library): Promise<boolean> {
 // Serialize the read-modify-rename, not downloads. Late writes from another
 // generation (including a delayed slider save) cannot replace a new import.
 let pendingWrite = Promise.resolve(true)
-function changeLibrary(id: string, change: (doc: Library) => Library): Promise<boolean> {
+function changeLibrary(id: string, change: (doc: Library) => Library | null | Promise<Library | null>): Promise<boolean> {
   pendingWrite = pendingWrite.then(async () => {
     const doc = await readLibrary()
-    return doc.id === id && writeLibrary(change(doc))
+    if (doc.id !== id) return false
+    const next = await change(doc)
+    if (next === null) return false
+    return next === doc || writeLibrary(next)
   }).catch(e => { console.error('dsh-any-background: could not update themes', e); return false })
   return pendingWrite
 }
@@ -869,19 +867,79 @@ async function readConfig(slot: Slot): Promise<ThemeConfig> {
   return cfg
 }
 
-function writeConfig(slot: Slot, config: ThemeConfig): Promise<boolean> {
-  const normalized = normalizeConfig(config)
-  warnUnknownConfigKeys(config, normalized)
-  return changeLibrary(slot.id, doc => ({ ...doc, themes: { ...doc.themes, [slot.side]: normalized } }))
+// In-place media replacements may leave every config field unchanged. Include
+// their generation in the cheap revision check, without storing it in exports.
+const mediaRev = new Map<ThemeSide, string>()
+function revision(doc: Library, side: ThemeSide): string {
+  return createHash('sha256').update(JSON.stringify([
+    doc.id, side, doc.policy, doc.themes[side], mediaRev.get(side),
+  ])).digest('hex')
+}
+
+function withConfig(doc: Library, side: ThemeSide, config: ThemeConfig): Library {
+  return { ...doc, themes: { ...doc.themes, [side]: normalizeConfig(config) } }
+}
+
+/** Take the copy INSIDE the queue. Mutators may stage a file first, but must
+ * never carry an earlier readConfig result across the queue boundary. */
+function updateSlot(slot: Slot, edit: (draft: ThemeConfig, doc: Library) => void | false | Promise<void | false>): Promise<boolean> {
+  return changeLibrary(slot.id, async doc => {
+    const draft = structuredClone(doc.themes[slot.side]!)
+    if (await edit(draft, doc) === false) return null
+    return withConfig(doc, slot.side, draft)
+  })
+}
+
+interface SettingsWrite { revision?: string; edits?: SettingEdit[]; config?: ThemeConfig; wallpaperKey?: string | null }
+
+async function writeSettings(slot: Slot, args: SettingsWrite): Promise<SaveResult> {
+  const result: SaveResult = { status: 'conflict' }
+  // An old tab left open across a plugin upgrade sends only {config}. Never
+  // let that snapshot restore a removed item or erase another tab's settings.
+  if (!args || typeof args.revision !== 'string') return result
+  const ok = await changeLibrary(slot.id, async doc => {
+    const current = doc.themes[slot.side]!
+    const stale = args.revision !== revision(doc, slot.side)
+    let config: ThemeConfig | null
+    if (args.edits !== undefined) {
+      config = mergeSettings(current, args.edits)
+      if (!config || config.profiles.length > MAX_PROFILES) return null
+      if (args.edits.some(e => e.key === 'bgState' || e.key === 'color')
+        && args.wallpaperKey !== await activeWallpaperKey(slot)) return null
+    } else {
+      // Explicit whole-config replacements require a matching snapshot.
+      if (stale || !args.config || typeof args.config !== 'object') return null
+      config = normalizeConfig(args.config)
+      warnUnknownConfigKeys(args.config, config)
+    }
+    const next = withConfig(doc, slot.side, config)
+    result.status = 'failed'
+    result.revision = revision(next, slot.side)
+    result.refresh = stale
+    return next
+  })
+  if (ok) result.status = 'saved'
+  return result
 }
 
 // Custom font bytes are machine-local, not embedded in a portable theme. Only
 // the enable switch belongs to each side; the actual file format is shared.
 const fontOwner = (doc: Library) => doc.themes.single ?? doc.themes.light!
-async function recordFontMime(fontMime: string | null): Promise<boolean> {
-  return changeLibrary((await readLibrary()).id, doc => {
+async function recordFontMime(fontMime: string | null, tmp?: string): Promise<boolean> {
+  return changeLibrary((await readLibrary()).id, async doc => {
+    if (tmp || fontMime === null) {
+      const target = fontMime && fontPathFor(fontMime)
+      if (tmp && target) await rename(tmp, target)
+      for (const name of FONT_CANDIDATES) {
+        const p = dshHomePath(DATA_DIR, name)
+        if (p !== target) await rm(p, { force: true })
+      }
+    }
     const themes = { ...doc.themes }
-    for (const side of themeSides(doc.policy)) themes[side] = { ...themes[side]!, fontMime }
+    for (const side of themeSides(doc.policy)) {
+      themes[side] = { ...themes[side]!, fontMime }
+      mediaRev.set(side, randomUUID())
+    }
     return { ...doc, themes }
   })
 }
@@ -930,16 +988,10 @@ async function activeWallpaperKey(slot: Slot): Promise<string | null> {
 async function writeWallpaper(slot: Slot, dataUrl: string | null): Promise<boolean> {
   await ensureDir()
   try {
-    if (dataUrl === null) {
-      await rm(wallpaperPath(slot), { force: true })
-      await clearPoolBinding(slot)
-      return true
-    }
+    if (dataUrl === null) return replaceWallpaper(slot, () => rm(wallpaperPath(slot), { force: true }))
     const bytes = decodeImageDataUrl(dataUrl)
     if (!bytes) return false
-    await writeFile(wallpaperPath(slot), bytes)
-    await clearPoolBinding(slot)
-    return true
+    return replaceWallpaper(slot, () => writeFile(wallpaperPath(slot), bytes))
   } catch (e) {
     console.error(`dsh-any-background: failed to write "${WALLPAPER_FILE}"`, e)
     return false
@@ -972,7 +1024,8 @@ function isImageBytes(buf: Buffer): boolean {
  *  rotation keep working through the single active slot. The response carries
  *  the serve URL, never the bytes. null removes the wallpaper.
  *  Returns { ok, wallpaperUrl?, wallpaperKey?, error? }. */
-async function writeWallpaperFromUrl(slot: Slot, url: string | null): Promise<{ ok: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; error?: string }> {
+async function writeWallpaperFromUrl(slot: Slot, url: string | null, refresh?: string): Promise<{ ok: boolean; wallpaperUrl?: string | null; wallpaperKey?: string | null; refreshedAt?: string; error?: string }> {
+  if (refresh !== undefined && refresh !== revision(await readLibrary(), slot.side)) return { ok: false, error: 'stale' }
   if (url === null) {
     const ok = await writeWallpaper(slot, null)
     return { ok, wallpaperUrl: null, error: ok ? undefined : 'remove failed' }
@@ -1005,16 +1058,12 @@ async function writeWallpaperFromUrl(slot: Slot, url: string | null): Promise<{ 
   // mismatched or hostile payload gets a clear error instead of a slot that
   // later renders as a broken image.
   if (!isImageBytes(buf)) return { ok: false, error: 'not an image' }
-  // Write the downloaded bytes straight to disk — no base64 string round-trip.
-  await ensureDir()
-  try {
-    await writeFile(wallpaperPath(slot), buf)
-  } catch (e) {
-    console.error('dsh-any-background: failed to write the downloaded wallpaper', e)
-    return { ok: false, error: 'write failed' }
-  }
-  await clearPoolBinding(slot)
-  return { ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot) }
+  // A daily download started by a background tab may finish after another
+  // page changed the source. Check the revision AGAIN at the commit point.
+  const refreshedAt = refresh !== undefined ? new Date().toISOString() : undefined
+  const ok = await replaceWallpaper(slot, () => writeFile(wallpaperPath(slot), buf), refresh, refreshedAt)
+  if (!ok) return { ok: false, error: refresh === undefined ? 'write failed' : 'stale' }
+  return { ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot), refreshedAt }
 }
 
 // ── Wallpaper rotation pool ───────────────────────────────────────────────────
@@ -1029,9 +1078,16 @@ async function ensureRotationDir(slot: Slot): Promise<void> {
   try { await mkdir(rotationDir(slot), { recursive: true }) } catch { /* read paths tolerate absence */ }
 }
 
-async function clearPoolBinding(slot: Slot): Promise<void> {
-  const cfg = await readConfig(slot)
-  if (cfg.rotation.activeFile) await writeConfig(slot, { ...cfg, rotation: { ...cfg.rotation, activeFile: null } })
+function replaceWallpaper(slot: Slot, publish: () => Promise<void>, refresh?: string, refreshedAt?: string): Promise<boolean> {
+  return updateSlot(slot, async (cfg, doc) => {
+    if (refresh !== undefined && (refresh !== revision(doc, slot.side) || !cfg.urlRefresh.enabled || cfg.rotation.enabled)) return false
+    await publish()
+    wallpaperKeyCache = null
+    mediaRev.set(slot.side, randomUUID())
+    cfg.rotation.activeFile = null
+    cfg.bgState = cfg.bgStates[await activeWallpaperKey(slot) ?? ''] ?? DEFAULT_CONFIG.bgState
+    if (refreshedAt) cfg.urlRefresh.last = refreshedAt
+  })
 }
 
 function imageExtFor(mime: string): string {
@@ -1061,84 +1117,71 @@ async function handleRotationAdd(slot: Slot, payload: unknown): Promise<{ ok: bo
   const thumb = sanitizeThumb((payload as { thumb?: unknown } | null)?.thumb)
   await ensureDir()
   await ensureRotationDir(slot)
-  const cfg = await readConfig(slot)
-  if (cfg.rotation.items.length >= MAX_ROTATION_ITEMS) return { ok: false, error: 'too many items' }
   // Millisecond timestamp + random suffix: two tabs adding in the same
   // millisecond must not overwrite each other's pool file.
   const file = `wp-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}.${imageExtFor(sniffImageMime(buf))}`
-  try {
-    await writeFile(mediaPath(slot, ROTATION_DIR, file), buf)
-  } catch (e) {
-    console.error('dsh-any-background: failed to write a rotation wallpaper', e)
-    return { ok: false, error: 'write failed' }
-  }
-  // Read-modify-write so a concurrent client config write cannot drop the item.
-  const fresh = await readConfig(slot)
-  const items = [...fresh.rotation.items, { file, thumb }]
-  if (!(await writeConfig(slot, { ...fresh, rotation: { ...fresh.rotation, items } }))) return { ok: false, error: 'config write failed' }
-  return { ok: true, index: items.length - 1, items }
+  let items: RotationItem[] = []
+  const ok = await updateSlot(slot, async cfg => {
+    items = cfg.rotation.items
+    if (items.length >= MAX_ROTATION_ITEMS) return false
+    await writeFile(mediaPath(slot, ROTATION_DIR, file), buf, { flag: 'wx' })
+    items.push({ file, thumb })
+  })
+  return ok ? { ok, index: items.length - 1, items } : { ok, error: 'add failed' }
 }
 
 async function handleRotationRemove(slot: Slot, payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
-  const idx = (payload as { index?: unknown } | null)?.index
-  if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
-  const cfg = structuredClone(await readConfig(slot))
-  const i = Math.floor(idx)
-  if (i < 0 || i >= cfg.rotation.items.length) return { ok: false, error: 'not found' }
-  const [removed] = cfg.rotation.items.splice(i, 1)
-  cfg.rotation.current = Math.max(0, Math.min(cfg.rotation.current >= i ? cfg.rotation.current - 1 : cfg.rotation.current, Math.max(0, cfg.rotation.items.length - 1)))
-  if (!(await writeConfig(slot, cfg))) return { ok: false, error: 'config write failed' }
-  if (removed !== undefined) {
-    try { await rm(mediaPath(slot, ROTATION_DIR, removed.file), { force: true }) } catch { /* already gone */ }
-  }
-  return { ok: true, items: cfg.rotation.items }
+  const { index, file } = payload as { index: number; file: string }
+  let items: RotationItem[] = []
+  const ok = await updateSlot(slot, cfg => {
+    const rot = cfg.rotation
+    if (!Number.isInteger(index) || !file || rot.items[index]?.file !== file) return false
+    rot.items.splice(index, 1)
+    if (rot.activeFile === file) rot.activeFile = null
+    if (rot.current >= index) rot.current = Math.max(0, rot.current - 1)
+    items = rot.items
+  })
+  if (!ok) return { ok, error: 'pool changed' }
+  await rm(mediaPath(slot, ROTATION_DIR, file), { force: true }).catch(() => {})
+  return { ok, items }
 }
 
 /** Activate a rotation item: copy its bytes over the active wallpaper slot and
  *  return the serve URL so the client applies it live (bytes never round-trip
  *  through the RPC response). */
-async function handleRotationSet(slot: Slot, payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; wallpaperKey?: string | null; error?: string }> {
-  const idx = (payload as { index?: unknown } | null)?.index
-  if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
-  const cfg = await readConfig(slot)
-  const i = Math.floor(idx)
-  const item = cfg.rotation.items[i]
-  if (item === undefined) return { ok: false, error: 'not found' }
-  try {
-    // copyFile streams kernel-side; the old read-into-memory/write path put
-    // every multi-MB pool image through the heap on each activation.
+interface PickRequest { index: number; file: string; auto?: boolean; due?: boolean; lastRotate?: string | null }
+async function handleRotationSet(slot: Slot, pick?: PickRequest) {
+  // No request means a boot advance. A deadline shared by two pages may be
+  // consumed only once. Never rely on the index of a stale, re-ordered pool.
+  let wallpaperKey: string | null = null
+  let lastRotate: string | null = null
+  let error = 'pool changed'
+  const ok = await updateSlot(slot, async cfg => {
+    const rot = cfg.rotation
+    if ((!pick || pick.due) && !rotationDue(rot)) return false
+    const index = pick ? pick.index : pickNextRotationIndex(rot)
+    const item = rot.items[index]
+    if (!Number.isInteger(index) || !item || (pick && pick.file !== item.file)) return false
+    if (pick?.auto && (item.excluded || pick.lastRotate !== rot.lastRotate)) return false
+    error = 'file missing'
     await copyFile(mediaPath(slot, ROTATION_DIR, item.file), wallpaperPath(slot))
-  } catch (e) {
-    console.error('dsh-any-background: failed to activate a rotation wallpaper', e)
-    const missing = typeof e === 'object' && e !== null && (e as { code?: string }).code === 'ENOENT'
-    return { ok: false, error: missing ? 'file missing' : 'write failed' }
-  }
-  // Persist the cursor the way advanceRotationIfDue does — merged into the
-  // FRESHEST on-disk config so a slider save landing inside this window is not
-  // clobbered. Manual activation mirrors the client's own semantics: only
-  // current moves; lastRotate fills in when it was never set, so a manual pick
-  // does not reset the daily/weekly cadence clock. A failed persist only
-  // re-opens the reload race the client's debounced save already closes — the
-  // wallpaper slot is switched either way, so this must not fail the response.
-  try {
-    const fresh = await readConfig(slot)
-    if (fresh.rotation.items[i]?.file === item.file) {
-      const merged: ThemeConfig = {
-        ...fresh,
-        backgroundType: 'image',
-        rotation: { ...fresh.rotation, current: i, activeFile: item.file, lastRotate: fresh.rotation.lastRotate ?? new Date().toISOString() },
-      }
-      if (!(await writeConfig(slot, merged))) {
-        console.warn('dsh-any-background: rotation cursor did not persist (the client save will catch up)')
-      }
-    }
-  } catch { /* best effort — see above */ }
-  return { ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot) }
+    wallpaperKeyCache = null
+    error = 'config write failed'
+    wallpaperKey = await activeWallpaperKey(slot)
+    cfg.bgState = cfg.bgStates[wallpaperKey ?? ''] ?? DEFAULT_CONFIG.bgState
+    cfg.backgroundType = 'image'
+    cfg.color = item.color ?? cfg.color
+    rot.current = index
+    rot.activeFile = item.file
+    if (!pick || pick.auto || !rot.lastRotate) rot.lastRotate = new Date().toISOString()
+    lastRotate = rot.lastRotate
+  })
+  return ok ? { ok, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey, lastRotate } : { ok, error }
 }
 
 /** Replace the whole rotation pool from an imported theme (v3 export): each
  *  entry's bytes are written under the name the exported config's metadata
- *  already points at, files the imported pool does not reference are dropped,
+ *  already points at, unused files are left for the orphan sweep,
  *  and the config's item list is rebuilt. Wholesale replacement matches import
  *  semantics — the rotation state lands exactly as it left the source machine
  *  (a v2 export could not carry pool bytes, so its entries pointed at files
@@ -1146,8 +1189,9 @@ async function handleRotationSet(slot: Slot, payload: unknown): Promise<{ ok: bo
 async function handleRotationRestore(slot: Slot, payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
   const raw = (payload as { items?: unknown } | null)?.items
   if (!Array.isArray(raw)) return { ok: false, error: 'invalid payload' }
+  if (raw.length > MAX_ROTATION_ITEMS) return { ok: false, error: 'too many items' }
   const entries: Array<RotationItem & { buf: Buffer }> = []
-  for (const it of raw.slice(0, MAX_ROTATION_ITEMS)) {
+  for (const it of raw) {
     const e = (it ?? {}) as { file?: unknown; thumb?: unknown; dataUrl?: unknown }
     const file = safeRotationFile(e.file)
     if (file === null) return { ok: false, error: 'invalid file name' }
@@ -1158,33 +1202,15 @@ async function handleRotationRestore(slot: Slot, payload: unknown): Promise<{ ok
   }
   await ensureDir()
   await ensureRotationDir(slot)
-  if (await exists(rotationDir(slot))) {
-    for (const name of await readdir(rotationDir(slot))) {
-      if (!entries.some(x => x.file === name)) {
-        await rm(mediaPath(slot, ROTATION_DIR, name), { force: true })
-      }
-    }
-  }
-  try {
-    for (const e of entries) await writeFile(mediaPath(slot, ROTATION_DIR, e.file), e.buf)
-  } catch (err) {
-    console.error('dsh-any-background: failed to restore the rotation pool', err)
-    return { ok: false, error: 'write failed' }
-  }
-  // Merge the rebuilt item list into the FRESHEST on-disk config — the same
-  // read-modify-write idiom as the other rotation handlers, so a concurrent
-  // slider save cannot be clobbered. The cursor clamps into the new range.
   const items = entries.map(({ buf: _bytes, ...item }) => item)
-  const fresh = await readConfig(slot)
-  const merged: ThemeConfig = {
-    ...fresh,
-    rotation: {
-      ...fresh.rotation,
-      current: Math.min(fresh.rotation.current, Math.max(0, items.length - 1)),
-      items,
-    },
-  }
-  if (!(await writeConfig(slot, merged))) return { ok: false, error: 'config write failed' }
+  const ok = await updateSlot(slot, async (cfg, doc) => {
+    if ((payload as SettingsWrite).revision !== revision(doc, slot.side)) return false
+    // Never sweep a live directory before its replacement has committed.
+    for (const e of entries) await writeFile(mediaPath(slot, ROTATION_DIR, e.file), e.buf)
+    cfg.rotation.items = items
+    mediaRev.set(slot.side, randomUUID())
+  })
+  if (!ok) return { ok, error: 'restore failed' }
   return { ok: true, items }
 }
 
@@ -1230,8 +1256,7 @@ async function writeVideoFromUrl(slot: Slot, url: string | null): Promise<{ ok: 
   const declared = Number(res.headers.get('content-length') ?? '')
   if (Number.isFinite(declared) && declared > VIDEO_FETCH_MAX) return { ok: false, error: 'too large' }
   await ensureDir()
-  const tmp = mediaPath(slot, VIDEO_DOWNLOAD_TMP)
-  const target = videoPathFor(slot, mime)
+  const tmp = mediaPath(slot, `${randomUUID()}.${VIDEO_DOWNLOAD_TMP}`)
   try {
     if (res.body === null) return { ok: false, error: 'empty response' }
     const out = createWriteStream(tmp)
@@ -1273,17 +1298,7 @@ async function writeVideoFromUrl(slot: Slot, url: string | null): Promise<{ ok: 
       nodeStream.on('error', () => reject(new Error('download failed')))
     })
     if (failed) return { ok: false, error: 'read failed' }
-    // One video owns the slot: clear every other variant, then promote.
-    for (const name of VIDEO_CANDIDATES) {
-      const p = mediaPath(slot, name)
-      if (p !== target) await rm(p, { force: true })
-    }
-    await rm(target, { force: true }) // Windows rename refuses to overwrite
-    await rename(tmp, target)
-    // Record the MIME server-side so the serve route resolves the correct
-    // file even before the client's next config write lands.
-    const cfg = await readConfig(slot)
-    if (cfg.videoMime !== mime) await writeConfig(slot, { ...cfg, videoMime: mime })
+    if (!await replaceVideo(slot, mime, target => rename(tmp, target))) throw new Error('video commit failed')
     return { ok: true, mime }
   } catch (e) {
     console.error('dsh-any-background: failed to download the background video', e)
@@ -1292,28 +1307,26 @@ async function writeVideoFromUrl(slot: Slot, url: string | null): Promise<{ ok: 
   }
 }
 
-/** Persist a video from a data URL (null removes every variant); only used
- *  for removal and small legacy/import payloads. */
-async function writeVideo(slot: Slot, dataUrl: string | null): Promise<boolean> {
-  await ensureDir()
-  try {
-    if (dataUrl === null) {
-      for (const name of VIDEO_CANDIDATES) await rm(mediaPath(slot, name), { force: true })
-      return true
-    }
-    const m = /^data:(video\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
-    if (!m) return false
-    const target = videoPathFor(slot, m[1]!)
+// Serialize publication, not the upload/download. Otherwise a second page's
+// cleanup can delete the winner's bytes while leaving its MIME in the config.
+function replaceVideo(slot: Slot, mime: string | null, publish?: (target: string) => Promise<void>): Promise<boolean> {
+  return updateSlot(slot, async cfg => {
+    const target = mime && videoPathFor(slot, mime)
+    if (target && publish) await publish(target)
     for (const name of VIDEO_CANDIDATES) {
       const p = mediaPath(slot, name)
       if (p !== target) await rm(p, { force: true })
     }
-    await writeFile(target, Buffer.from(m[2]!, 'base64'))
-    return true
-  } catch (e) {
-    console.error('dsh-any-background: failed to write the background video', e)
-    return false
-  }
+    cfg.videoMime = mime
+    mediaRev.set(slot.side, randomUUID())
+  })
+}
+
+async function writeVideo(slot: Slot, dataUrl: string | null): Promise<boolean> {
+  if (dataUrl === null) return replaceVideo(slot, null)
+  const m = /^data:(video\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
+  if (!m) return false
+  return replaceVideo(slot, m[1]!, target => writeFile(target, Buffer.from(m[2]!, 'base64')))
 }
 
 /** Drop a partial upload's temp file once its sink is really closed. Windows
@@ -1411,8 +1424,7 @@ async function handleVideoUpload(req: any, res: any, slot: Slot): Promise<void> 
   try {
     await ensureDir()
     // Own temp file: a concurrent wallpaper upload must not corrupt this one.
-    const tmp = mediaPath(slot, VIDEO_UPLOAD_TMP)
-    const target = videoPathFor(slot, mime)
+    const tmp = mediaPath(slot, `${randomUUID()}.${VIDEO_UPLOAD_TMP}`)
     const out = createWriteStream(tmp)
     let received = 0
     let failed = false
@@ -1439,19 +1451,7 @@ async function handleVideoUpload(req: any, res: any, slot: Slot): Promise<void> 
     out.on('finish', async () => {
       if (failed) return
       try {
-        // One video owns the slot: clear every other variant, then promote.
-        for (const name of VIDEO_CANDIDATES) {
-          const p = mediaPath(slot, name)
-          if (p !== target) await rm(p, { force: true })
-        }
-        // Windows rename refuses to overwrite (EEXIST): drop the old one first.
-        await rm(target, { force: true })
-        await rename(tmp, target)
-        // Record the MIME server-side right away (mirrors writeVideoFromUrl), so
-        // a reload between this response and the client's next config write
-        // still resolves the correct file instead of renaming it by the old MIME.
-        const cfg = await readConfig(slot)
-        if (cfg.videoMime !== mime) await writeConfig(slot, { ...cfg, videoMime: mime })
+        if (!await replaceVideo(slot, mime, target => rename(tmp, target))) throw new Error('video commit failed')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
       } catch (e) {
@@ -1517,7 +1517,7 @@ async function handleWallpaperUpload(req: any, res: any, slot: Slot): Promise<vo
   }
   try {
     await ensureDir()
-    const tmp = mediaPath(slot, UPLOAD_TMP)
+    const tmp = mediaPath(slot, `${randomUUID()}.${UPLOAD_TMP}`)
     const out = createWriteStream(tmp)
     let received = 0
     let failed = false
@@ -1561,10 +1561,7 @@ async function handleWallpaperUpload(req: any, res: any, slot: Slot): Promise<vo
           res.end(JSON.stringify({ ok: false, error: 'not an image' }))
           return
         }
-        // Windows rename refuses to overwrite (EEXIST): drop the old one first.
-        await rm(wallpaperPath(slot), { force: true })
-        await rename(tmp, wallpaperPath(slot))
-        await clearPoolBinding(slot)
+        if (!await replaceWallpaper(slot, () => rename(tmp, wallpaperPath(slot)))) throw new Error('wallpaper commit failed')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, wallpaperUrl: mediaRoute(slot, WALLPAPER_ROUTE), wallpaperKey: await activeWallpaperKey(slot) }))
       } catch (e) {
@@ -1651,7 +1648,7 @@ async function handleFontUpload(req: any, res: any): Promise<void> {
   }
   try {
     await ensureDir()
-    const tmp = dshHomePath(DATA_DIR, FONT_UPLOAD_TMP)
+    const tmp = dshHomePath(DATA_DIR, `${randomUUID()}.${FONT_UPLOAD_TMP}`)
     const out = createWriteStream(tmp)
     let received = 0
     let failed = false
@@ -1699,19 +1696,7 @@ async function handleFontUpload(req: any, res: any): Promise<void> {
           res.end(JSON.stringify({ ok: false, error: 'not a font (expected ttf/otf/woff/woff2)' }))
           return
         }
-        const target = fontPathFor(mime)
-        // One font owns the slot: clear every other variant, then promote.
-        for (const name of FONT_CANDIDATES) {
-          const p = dshHomePath(DATA_DIR, name)
-          if (p !== target) await rm(p, { force: true })
-        }
-        // Windows rename refuses to overwrite (EEXIST): drop the old one first.
-        await rm(target, { force: true })
-        await rename(tmp, target)
-        // Record the MIME server-side right away (mirrors the video slot), so a
-        // reload between this response and the client's next config write still
-        // resolves the correct file.
-        await recordFontMime(mime)
+        if (!await recordFontMime(mime, tmp)) throw new Error('font commit failed')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, fontUrl: FONT_ROUTE, mime }))
       } catch (e) {
@@ -1726,77 +1711,36 @@ async function handleFontUpload(req: any, res: any): Promise<void> {
   }
 }
 
-/** Remove every stored font variant and clear the recorded MIME. */
-async function removeFontFile(): Promise<boolean> {
-  try {
-    for (const name of FONT_CANDIDATES) await rm(dshHomePath(DATA_DIR, name), { force: true })
-    await rm(dshHomePath(DATA_DIR, FONT_UPLOAD_TMP), { force: true })
-    return await recordFontMime(null)
-  } catch (e) {
-    console.error('dsh-any-background: failed to remove the custom font', e)
-    return false
-  }
-}
-
 const NS = 'dshAnyBackground'
 const RPC_CHANNEL = '/dsh-any-background'
 const RPC_BODY_MAX = 300 * 1024 * 1024
-
-/** Advance the rotation pool when its cadence is due: pick the next item,
- *  copy it over the active wallpaper slot, and persist the rotation state.
- *  Runs inside `read` so a reload restores the NEW wallpaper directly — the
- *  old one never reaches the screen. The client's maybeRotate stays as a
- *  fallback and skips when this already advanced (the `rotated` flag).
- *  The due/next math is the SHARED implementation (`src/shared/rotation.ts`)
- *  so both halves can never disagree on a day/week boundary. */
-async function advanceRotationIfDue(slot: Slot): Promise<boolean> {
-  const cfg = await readConfig(slot)
-  const rot = cfg.rotation
-  if (!rotationDue(rot)) return false
-  const now = new Date()
-  const idx = pickNextRotationIndex(rot)
-  const item = rot.items[idx]
-  if (item === undefined) return false
-  try {
-    // copyFile streams kernel-side (see handleRotationSet).
-    await copyFile(mediaPath(slot, ROTATION_DIR, item.file), wallpaperPath(slot))
-  } catch (e) {
-    console.error('dsh-any-background: failed to advance the rotation pool', e)
-    return false
-  }
-  // Persist only the rotation fields, merged into the FRESHEST on-disk config:
-  // the browser half saves slider moves on a 250 ms debounce, and writing the
-  // snapshot read at the top of this function (before the multi-MB file copy)
-  // would clobber a save that landed in that window. Reading back-to-back with
-  // the write minimizes the window, and only rotation is overwritten. The merge
-  // builds a COPY — readConfig hands back its cached object, and mutating that
-  // in place would leave the cache describing a rotation the disk never got if
-  // the write below fails.
-  const merged: ThemeConfig = {
-    ...(await readConfig(slot)),
-    backgroundType: 'image',
-    rotation: { ...rot, activeFile: item.file, current: idx, lastRotate: now.toISOString() },
-  }
-  // A failed write means lastRotate/current never land on disk — report "not
-  // advanced" so the client-side fallback performs (and persists) the switch.
-  if (!(await writeConfig(slot, merged))) return false
-  return true
-}
 
 /** Only a boot read advances 'reload'; exporting and switching must never do so. */
 async function themeSnapshot(doc: Library, env: ThemeEnvironment, hostInfo: Promise<HostInfo>, boot: boolean, requested?: unknown) {
   const side = doc.policy === null ? 'single'
     : requested === 'light' || requested === 'dark' ? requested : resolveVariant(doc.policy, env)
   const slot: Slot = { id: doc.id, side }
-  const rotated = boot && await advanceRotationIfDue(slot)
-  const [wallpaperUrl, wallpaperKey, vidUrl, fntUrl, host] = await Promise.all([
-    wallpaperServeUrl(slot), activeWallpaperKey(slot), videoUrl(slot), fontUrl(), hostInfo,
-  ])
-  return {
-    config: await readConfig(slot), host, rotated, firstRun: !(await exists(configPath())),
-    wallpaperUrl, wallpaperKey, videoUrl: vidUrl, fontUrl: fntUrl,
-    scope: slotToken(slot), pair: doc.policy ? { ...doc.policy, id: doc.id, active: side } : null,
+  const rotated = boot && rotationDue(doc.themes[side]!.rotation) && (await handleRotationSet(slot)).ok
+  // A concurrent media operation (including MIME recovery below) may change
+  // the config during lookup. Retry the *read*, never the boot advance.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const barrier = pendingWrite
+    await barrier
+    const latest = await readLibrary()
+    if (latest.id !== slot.id || (requested == null && latest.policy && resolveVariant(latest.policy, env) !== side)) {
+      return themeSnapshot(latest, env, hostInfo, false, requested)
+    }
+    const [wallpaperUrl, wallpaperKey, vidUrl, fntUrl, host, stored] = await Promise.all([
+      wallpaperServeUrl(slot), activeWallpaperKey(slot), videoUrl(slot), fontUrl(), hostInfo, exists(configPath()),
+    ])
+    if (barrier !== pendingWrite) continue
+    return {
+      config: latest.themes[side]!, revision: revision(latest, side), host, rotated, firstRun: !stored,
+      wallpaperUrl, wallpaperKey, videoUrl: vidUrl, fontUrl: fntUrl,
+      scope: slotToken(slot), pair: latest.policy ? { ...latest.policy, id: latest.id, active: side } : null,
+    }
   }
+  throw new Error('theme changed while reading; retry')
 }
 
 /** Dispatch one decoded RPC method to the matching persistence routine and
@@ -1808,11 +1752,17 @@ async function handleRpcMethod(
 ): Promise<{ ok: boolean; value?: unknown; error?: { code: string; message: string; details: object } }> {
   const method = endpoint.slice(`${NS}/`.length)
   try {
-    const args = (payload ?? {}) as { scope?: unknown; env?: ThemeEnvironment; patch?: unknown; targets?: unknown; side?: unknown }
+    const args = (payload ?? {}) as SettingsWrite & { scope?: unknown; env?: ThemeEnvironment; patch?: unknown; targets?: unknown; side?: unknown; refresh?: string }
+    await pendingWrite
     const doc = await readLibrary()
     const env = args.env ?? { dark: false, minutes: 0 }
     if (method === 'read') return { ok: true, value: await themeSnapshot(doc, env, hostInfo, true) }
+    if (method === 'sync') {
+      const side = doc.policy ? resolveVariant(doc.policy, env) : 'single'
+      return { ok: true, value: args.revision === revision(doc, side) ? null : await themeSnapshot(doc, env, hostInfo, false) }
+    }
     const slot = identifySlot(doc, args.scope)
+    if (!slot && method === 'writeConfig') return { ok: true, value: { status: 'conflict' } }
     if (!slot) return { ok: false, error: { code: 'stale-theme', message: 'theme replaced; reload the page', details: {} } }
     switch (method) {
       case 'peek':
@@ -1839,13 +1789,13 @@ async function handleRpcMethod(
         }) }
       }
       case 'writeConfig':
-        return { ok: true, value: await writeConfig(slot, (payload as { config?: unknown } | null)?.config as ThemeConfig ?? {}) }
+        return { ok: true, value: await writeSettings(slot, args) }
       case 'setWallpaper':
         return { ok: true, value: await writeWallpaper(slot, ((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
       case 'setVideo':
         return { ok: true, value: await writeVideo(slot, ((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
       case 'setWallpaperUrl':
-        return { ok: true, value: await writeWallpaperFromUrl(slot, ((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
+        return { ok: true, value: await writeWallpaperFromUrl(slot, ((payload as { url?: unknown } | null)?.url ?? null) as string | null, args.refresh) }
       case 'setVideoUrl':
         return { ok: true, value: await writeVideoFromUrl(slot, ((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
       case 'rotationAdd':
@@ -1853,11 +1803,11 @@ async function handleRpcMethod(
       case 'rotationRemove':
         return { ok: true, value: await handleRotationRemove(slot, payload) }
       case 'rotationSet':
-        return { ok: true, value: await handleRotationSet(slot, payload) }
+        return { ok: true, value: await handleRotationSet(slot, (payload ?? {}) as PickRequest) }
       case 'rotationRestore':
         return { ok: true, value: await handleRotationRestore(slot, payload) }
       case 'removeFont':
-        return { ok: true, value: await removeFontFile() }
+        return { ok: true, value: await recordFontMime(null) }
       default:
         return { ok: false, error: { code: 'dsh-any-background/bad-request', message: `unknown endpoint ${endpoint}`, details: { issues: [] } } }
     }
@@ -1916,9 +1866,18 @@ async function handleThemeUpload(req: any, res: any, slot: Slot, hostInfo: Promi
 const KEEP_CORRUPT_ARCHIVES = 3
 const ORPHAN_GRACE_MS = 10 * 60 * 1000
 
+async function sweepTemps(dir: string, names: string[]) {
+  for (const name of names) {
+    if (!/^(?:[a-f0-9-]{36}\.(?:(?:wallpaper|font|video)\.upload|video\.download)|theme-config\.json\.[a-f0-9-]{36})\.tmp$/.test(name)) continue
+    const p = join(dir, name)
+    if (Date.now() - (await stat(p)).mtimeMs >= ORPHAN_GRACE_MS) await rm(p, { force: true })
+  }
+}
+
 async function sweepDataDir(): Promise<void> {
   try {
     const entries = await readdir(dataDir())
+    await sweepTemps(dataDir(), entries)
     for (const name of entries) {
       if (name === UPLOAD_TMP || name === VIDEO_UPLOAD_TMP || name === FONT_UPLOAD_TMP || name === VIDEO_DOWNLOAD_TMP) {
         await rm(dshHomePath(DATA_DIR, name), { force: true })
@@ -1938,8 +1897,10 @@ async function sweepDataDir(): Promise<void> {
       await rm(dshHomePath(DATA_DIR, c.name), { force: true })
     }
     const doc = await readLibrary()
+    if (!await exists(configPath())) return // missing/archived config: keep the media recoverable
     for (const side of themeSides(doc.policy)) {
       const slot = { id: doc.id, side }
+      if (slot.id) await sweepTemps(mediaPath(slot), await readdir(mediaPath(slot)))
       if (!(await exists(rotationDir(slot)))) continue
       const referenced = new Set(doc.themes[side]!.rotation.items.map(it => it.file))
       const now = Date.now()
@@ -1959,7 +1920,7 @@ async function sweepDataDir(): Promise<void> {
 
 export function apply(ctx: any): void {
   // Clean crash leftovers before anything else touches the data dir.
-  void sweepDataDir()
+  pendingWrite = pendingWrite.then(async () => { await sweepDataDir(); return true })
   // The host release is decided once, here, from the anchor the running app was
   // composed with (`installAnchor` is that app's own package.json). A detection
   // that throws must not take the `read` RPC down with it — that is the call the

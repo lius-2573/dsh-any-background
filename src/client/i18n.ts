@@ -1,3 +1,5 @@
+import { MAX_ROTATION_ITEMS } from '../shared/rotation.ts'
+
 export const NS = 'settings.anyBg'
 
 export const zh: Record<string, string> = {
@@ -97,6 +99,7 @@ export const zh: Record<string, string> = {
   exportTheme: '导出配置',
   importTheme: '导入配置',
   themeBusy: '正在处理主题…',
+  themeConflict: '其他页面已修改此设置。本次更改未保存，正在同步最新配置。',
   pairOpen: '设置双主题',
   pairMode: '切换整套主题',
   pairEditingLight: '当前编辑：亮色',
@@ -229,6 +232,7 @@ export const zh: Record<string, string> = {
   rotShuffle: '随机',
   rotOrder: '顺序',
   rotReload: '每次刷新',
+  rotHalfHourly: '每 30 分钟',
   rotHourly: '每小时',
   rotDaily: '每天',
   rotWeekly: '每周',
@@ -237,7 +241,7 @@ export const zh: Record<string, string> = {
   rotPicked: '已切换到选中的壁纸',
   rotPickFail: '应用失败：轮换池文件丢失，试着移除后重新添加',
   rotUpdateFail: '更新轮换池失败，请重试',
-  rotLimit: '轮换池图片过多，每套主题最多 30 张',
+  rotLimit: `每套主题的轮换池最多可放 ${MAX_ROTATION_ITEMS} 张图片`,
   rotSelect: '选择壁纸',
   rotSelected: '已选',
   rotSelectAll: '全选',
@@ -349,6 +353,7 @@ export const en: Record<string, string> = {
   exportTheme: 'Export',
   importTheme: 'Import',
   themeBusy: 'Updating theme…',
+  themeConflict: 'Another page changed this setting. Your edit was not saved. Loading the latest settings.',
   pairOpen: 'Pair themes',
   pairMode: 'Switch themes',
   pairEditingLight: 'Editing: Light',
@@ -481,6 +486,7 @@ export const en: Record<string, string> = {
   rotShuffle: 'Shuffle',
   rotOrder: 'In order',
   rotReload: 'Every refresh',
+  rotHalfHourly: 'Every 30 minutes',
   rotHourly: 'Hourly',
   rotDaily: 'Daily',
   rotWeekly: 'Weekly',
@@ -489,7 +495,7 @@ export const en: Record<string, string> = {
   rotPicked: 'Wallpaper switched to the selected image',
   rotPickFail: 'Apply failed: the pool file is missing — remove it and re-add',
   rotUpdateFail: 'Could not update the rotation pool. Try again.',
-  rotLimit: 'Too many rotation images. Each theme supports up to 30.',
+  rotLimit: `Each theme supports up to ${MAX_ROTATION_ITEMS} rotation images.`,
   rotSelect: 'Select wallpaper',
   rotSelected: 'Selected:',
   rotSelectAll: 'Select all',

@@ -1,4 +1,5 @@
 import { normalizePolicy, type ImportManifest, type PairPolicy, type ThemeSide } from '../shared/themes'
+import { MAX_ROTATION_ITEMS } from '../shared/rotation'
 import { pair } from './state'
 import { fetchTheme, mediaUrl, rotationFileUrl, themeEnvironment, type StoredTheme } from './rpc'
 import type { ThemeConfig } from './types'
@@ -58,7 +59,7 @@ function appendTheme(manifest: ImportManifest, parts: Blob[], side: ThemeSide, t
   if (!Array.isArray(entries) || !Array.isArray(items) || items.length !== entries.length) {
     throw new Error('incomplete rotation pool')
   }
-  if (items.length > 30) throw new ThemeSizeError('pool')
+  if (items.length > MAX_ROTATION_ITEMS) throw new ThemeSizeError('pool')
   const byFile = new Map(entries.map(it => [it.file, it.dataUrl]))
   // Old exports have only a cursor. Adopt that binding only if the embedded
   // wallpaper really is the cursor's image, never for an unrelated upload.

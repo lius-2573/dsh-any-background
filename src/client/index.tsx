@@ -8,8 +8,14 @@
 import { defineStore } from './runtime'
 import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance } from './types'
 import { NS, zh, en } from './i18n'
-import { cfg, pair, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, adoptBgStateFor, seedBgStateFor, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rUrlRefresh, rSchedule, rScheme, rColorScheme, rSchemeOverride, currentAppearance, applyAppearance } from './state'
-import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, adoptStoredTheme, fetchTheme, mediaUrl, rpcCall, themeEnvironment, type StoredTheme, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, removeFont as rpcRemoveFont, rotationAdd, rotationRemove, rotationActivate, setVideoFromUrl as rpcSetVideoFromUrl, setWallpaperFromUrl } from './rpc'
+import { cfg, pair, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, adoptBgStateFor, seedBgStateFor, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rUrlRefresh, rSchedule, rScheme, rColorScheme, rSchemeOverride, currentAppearance, applyAppearance, setPickedColor } from './state'
+import {
+  RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave,
+  adoptStoredTheme, fetchTheme, mediaUrl, rpcCall, themeEnvironment, type StoredTheme,
+  persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, removeFont as rpcRemoveFont,
+  rotationAdd, rotationRemove, rotationActivate, setVideoFromUrl as rpcSetVideoFromUrl, setWallpaperFromUrl,
+  watchSettings, announceChange, requestSync, writeNow, acceptPool, acceptBatch, acceptFrame,
+} from './rpc'
 import { downloadThemes, importThemes, ThemeSizeError } from './theme-files'
 import { resolveVariant, type PairPolicy, type PairState } from '../shared/themes'
 import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyStrokes, applyFontFace, watchParts, watchThemeResets, regenerateGeneratedBg, setBackgroundType, updateGeneratedBg, applyThemeColor, onGeneratedSnapshot, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS } from './wallpaper'
@@ -285,13 +291,16 @@ export function apply(ctx: Ctx): void {
   }
 
   // ── Wallpaper rotation ───────────────────────────────────────────────────────
-  /** Extract the theme color once from a freshly activated wallpaper and run
-   *  the full adaptation (host skin + editor wheel sync); the caller persists. */
+  /** Restore an imported palette or sample the newly selected wallpaper.
+   *  Both activation paths update the host skin and the editor wheel. */
   const adoptWallpaperColor = async (dataUrl: string): Promise<void> => {
-    const hsl = await extractWallpaperColor(dataUrl, rBgState())
+    const owner = cfg, before = cfg.color
+    const { items, activeFile } = rRotation()
+    const saved = items.find(it => it.file === activeFile)?.color
+    const hsl = saved ? [...saved] as [number, number, number] : await extractWallpaperColor(dataUrl, rBgState())
     // The wallpaper may have been swapped while the image was decoding; a stale
     // pick must not overwrite the new picture's color.
-    if (disposed || !hsl || rWp() !== dataUrl) return
+    if (disposed || owner !== cfg || before !== cfg.color || !hsl || rWp() !== dataUrl) return
     cfg.color = hsl
     registerCustom(hsl[0], hsl[1], hsl[2])
     colorRev++
@@ -302,14 +311,15 @@ export function apply(ctx: Ctx): void {
    *  slot; the client applies the returned serve URL through the normal image
    *  path, then re-extracts the theme color from the new picture so the
    *  palette follows the rotation. */
-  const applyRotationIndex = async (idx: number, auto: boolean): Promise<boolean> => {
+  const applyRotationIndex = async (idx: number, auto: boolean, due = false): Promise<boolean> => {
     const owner = cfg
     const rot = rRotation()
     if (idx < 0 || idx >= rot.items.length) return false
     if (!await flushSave() || disposed || owner !== cfg) return false
-    const r = await rotationActivate(idx)
+    const r = await rotationActivate(idx, auto, due)
     if (disposed || owner !== cfg) return false
     if (!r.ok || !r.wallpaperUrl) {
+      requestSync()
       console.warn('dsh-any-background: rotation activate failed', r.error)
       return false
     }
@@ -323,11 +333,9 @@ export function apply(ctx: Ctx): void {
     // by content, so A → B → A gets A's framing back even though every pool item
     // shares one serve URL. No key = fresh picture = default frame (old behaviour).
     adoptBgStateFor(r.wallpaperKey ?? null)
-    cfg.rotation = { ...rRotation(), current: idx, activeFile: rot.items[idx].file, lastRotate: auto || rot.lastRotate === null ? new Date().toISOString() : rot.lastRotate }
-    // The picture just switched, so any saved pick describes the old wallpaper:
-    // extract once from the new one to re-adapt (placement state matches the
-    // previous image, so a size mismatch makes the extractor fall back to the
-    // whole picture — the desired behavior for a fresh wallpaper).
+    acceptFrame(rot.items[idx].color)
+    cfg.rotation = { ...rRotation(), current: idx, activeFile: rot.items[idx].file, lastRotate: r.lastRotate ?? rot.lastRotate }
+    // Use the active file, never the old theme color or the previous cursor.
     if (cfg.backgroundType === 'image') await adoptWallpaperColor(rWp()!)
     if (disposed || owner !== cfg) return false
     applyThemeColor()
@@ -346,7 +354,7 @@ export function apply(ctx: Ctx): void {
 
   const maybeRotate = async (): Promise<void> => {
     if (!rotationDue()) return
-    await applyRotationIndex(pickNextRotationIndex(), true)
+    await applyRotationIndex(pickNextRotationIndex(), true, true)
   }
 
   // ── URL wallpaper daily refresh (issue #35 ②) ──────────────────────────────
@@ -355,13 +363,14 @@ export function apply(ctx: Ctx): void {
   // still forever. This re-fetches it on the day boundary. The fetch itself is
   // the host's `setWallpaperUrl` RPC — the browser cannot cross-origin fetch
   // an arbitrary wallpaper host, the node half has no such fence.
-  const refreshUrlWallpaper = async (): Promise<boolean> => {
+  const refreshUrlWallpaper = async (): Promise<boolean | null> => {
     const owner = cfg
     const ur = cfg.urlRefresh
     if (!ur.enabled || ur.url === '') return false
-    const r = await setWallpaperFromUrl(ur.url)
+    const r = await setWallpaperFromUrl(ur.url, true)
     if (disposed || owner !== cfg) return false
     if (!r.ok) {
+      if (r.error === 'stale') { requestSync(); return null }
       console.warn('dsh-any-background: url wallpaper refresh failed', r.error)
       return false
     }
@@ -373,6 +382,8 @@ export function apply(ctx: Ctx): void {
     setWpImageUrl(r.wallpaperUrl ?? null)
     setWpUrl(rWpImage())
     adoptBgStateFor(r.wallpaperKey ?? null)
+    acceptFrame()
+    cfg.urlRefresh = { ...ur, last: r.refreshedAt ?? new Date().toISOString() }
     await adoptWallpaperColor(rWp()!)
     if (disposed || owner !== cfg) return false
     applyThemeColor()
@@ -395,8 +406,8 @@ export function apply(ctx: Ctx): void {
     if (last !== null && !isNaN(last.getTime()) && last.toDateString() === new Date().toDateString()) return
     const owner = cfg
     const ok = await refreshUrlWallpaper()
-    if (disposed || owner !== cfg) return
-    cfg.urlRefresh = { ...rUrlRefresh(), last: new Date().toISOString() }
+    if (disposed || owner !== cfg || ok === null) return
+    if (!ok) cfg.urlRefresh = { ...rUrlRefresh(), last: new Date().toISOString() }
     persistConfig()
     if (ok) syncMetaNow()
   }
@@ -438,11 +449,11 @@ export function apply(ctx: Ctx): void {
     colorTimerRef.current = null
     adoptStoredTheme(snapshot)
     const { rotated: serverRotated, firstRun, wallpaperKey } = snapshot
+    if (serverRotated) announceChange()
     if (boot && firstRun) {
       // Nothing was ever persisted on this machine (no theme-config.json).
-      // Write the browser half's full default set straight away and re-read it
-      // back once, so the restored appearance genuinely comes from disk rather
-      // than from in-memory defaults that exist on no reboot.
+      // Materialize the host defaults with an empty edit, not a replacement:
+      // a second first-run page may already have started changing them.
       persistConfig()
       if (await flushSave()) adoptStoredTheme(await fetchTheme('peek'))
       if (disposed) return false
@@ -463,12 +474,7 @@ export function apply(ctx: Ctx): void {
     // Re-register the skin with the restored color so UI and theme never diverge.
     refreshPalette()
     if (serverRotated) {
-      // The wallpaper was swapped server-side while the theme color still
-      // describes the previous picture: re-extract once so the palette
-      // follows the rotation (same adaptation as a client-side advance).
-      // Persist the extracted pick — the disk still holds the old color, and
-      // without this every later reload would restore it over the new
-      // wallpaper.
+      // Mirror live rotation, including the automatic extraction fallback.
       if (cfg.backgroundType === 'image' && rWp()) {
         await adoptWallpaperColor(rWp()!)
         saveConfig()
@@ -535,10 +541,16 @@ export function apply(ctx: Ctx): void {
       return false
     } finally { finishTheme() }
   }
-  const replaceThemes = (first: File, second?: File) => themeAction(async () => restoreTheme(await importThemes(first, second)))
+  const replaceThemes = (first: File, second?: File) => themeAction(async () => {
+    const snapshot = await importThemes(first, second)
+    announceChange()
+    return restoreTheme(snapshot)
+  })
   const switchPair = (patch?: Partial<PairPolicy>) => themeAction(async () => {
     if (!pair) return false
-    return restoreTheme(await fetchTheme('selectTheme', { patch }))
+    const snapshot = await fetchTheme('selectTheme', { patch })
+    if (patch) announceChange()
+    return restoreTheme(snapshot)
   })
 
   // 4. Wallpaper. The server resolves the side before any boot advancement.
@@ -676,7 +688,7 @@ export function apply(ctx: Ctx): void {
       },
       setColor: (nh: number, ns: number, nl: number) => {
         const [sh, ss, sl] = hsvToHsl(nh, ns, nl)
-        cfg.color = [sh, ss, sl]
+        setPickedColor([sh, ss, sl])
         saveConfig()
         // Preview UI stays synchronous for instant feedback; the expensive work
         // (theme registration + token writes + persist) is debounced by 80ms.
@@ -707,6 +719,7 @@ export function apply(ctx: Ctx): void {
         // Restore the frame this picture was last given (issue #42); a picture
         // without an entry (fresh upload) or a removal starts from the default.
         adoptBgStateFor(u === null ? null : wallpaperKey)
+        acceptFrame()
         if (u === null) {
           // Removing the background clears the stored video as well.
           setWpVideoUrl(null, null)
@@ -830,7 +843,7 @@ export function apply(ctx: Ctx): void {
         const st = cfg.backgroundType === 'video' ? rVideoBgState() : rBgState()
         const hsl = await extractWallpaperColor(url, st)
         if (disposed || !hsl || rWp() !== url) return false
-        cfg.color = hsl
+        setPickedColor(hsl)
         registerCustom(hsl[0], hsl[1], hsl[2])
         applyWp()
         saveConfig()
@@ -846,11 +859,13 @@ export function apply(ctx: Ctx): void {
       setPairMode: patch => switchPair(patch),
       applyBatch: (targets, patch) => themeAction(async () => {
         if (!pair || await rpcCall('batchThemes', { targets, patch }) !== true) return false
+        announceChange()
         if (targets.includes(pair.active)) {
           const wasEnabled = cfg.rotation.enabled
           const next = applyBatchPatch(cfg, patch)
           cfg.bgMode = next.bgMode
           cfg.rotation = next.rotation
+          acceptBatch(patch)
           applyWp(); syncBg(); syncMetaNow()
           if (!wasEnabled && patch.enabled === true) await maybeRotate()
         }
@@ -859,7 +874,7 @@ export function apply(ctx: Ctx): void {
       setItemOptions: (files, options) => themeAction(async () => {
         const rot = rRotation()
         const rotation = { ...rot, items: patchItems(rot.items, files, options) }
-        if (await rpcCall('writeConfig', { config: { ...cfg, rotation } }) !== true || disposed) return false
+        if (!await writeNow({ ...cfg, rotation }) || disposed) return false
         cfg.rotation = rotation
         applyWp(); syncBg(); syncMetaNow()
         return true
@@ -972,13 +987,12 @@ export function apply(ctx: Ctx): void {
           if (disposed || owner !== cfg) return false
           if (r.ok && r.items !== undefined) {
             cfg.rotation = { ...rRotation(), items: r.items as RotationItem[] }
+            acceptPool(r.items)
             added = true
           }
         }
         if (added) {
-          // Server already wrote the items into its config copy; re-persist so
-          // the client's full config (meta included) stays authoritative.
-          persistConfig()
+          // The server owns membership. Never echo a captured pool back.
           syncMetaNow()
           syncBg()
         }
@@ -988,7 +1002,8 @@ export function apply(ctx: Ctx): void {
         const owner = cfg
         if (!await flushSave() || disposed || owner !== cfg) return false
         const r = await rotationRemove(index)
-        if (disposed || owner !== cfg || !r.ok || r.items === undefined) return false
+        if (disposed || owner !== cfg) return false
+        if (!r.ok || r.items === undefined) { requestSync(); return false }
         const rot = rRotation()
         cfg.rotation = {
           ...rot,
@@ -996,7 +1011,7 @@ export function apply(ctx: Ctx): void {
           activeFile: rot.items[index]?.file === rot.activeFile ? null : rot.activeFile,
           current: Math.max(0, Math.min(rot.current >= index ? rot.current - 1 : rot.current, Math.max(0, r.items.length - 1))),
         }
-        persistConfig()
+        acceptPool(r.items)
         syncMetaNow()
         applyWp(); syncBg()
         return true
@@ -1123,9 +1138,11 @@ export function apply(ctx: Ctx): void {
   const disposeThemeResets = watchThemeResets()
   ctx.effect(() => () => { disposeThemeResets() }, 'dsh-any-background: theme resets watch')
 
-  // 9. Flush any pending debounced config write when the page is hidden or
-  // closed, so the last slider position is never lost to the debounce window.
-  const onPageHide = (): void => { void flushSave() }
-  window.addEventListener('pagehide', onPageHide)
-  ctx.effect(() => () => window.removeEventListener('pagehide', onPageHide), 'dsh-any-background: pagehide flush')
+  // A peer change is a non-boot restore: no extra 'reload' pick, seed, or
+  // automatic save. Keep the existing editor mounted for unchanged reads.
+  ctx.effect(() => watchSettings(() => !themeBusy && !disposed, async snapshot => {
+    themeBusy = true
+    syncTheme()
+    try { await restoreTheme(snapshot) } finally { finishTheme() }
+  }), 'dsh-any-background: cross-tab save and refresh')
 }

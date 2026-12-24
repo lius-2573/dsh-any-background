@@ -57,6 +57,12 @@ function ThemeShell(props: ThemeSectionProps & { surface?: ThemeSurface }) {
     toastTimer.current = window.setTimeout(() => setToast(null), 2600)
   }, [])
 
+  useEffect(() => {
+    const conflict = () => notify(t('themeConflict'), false)
+    window.addEventListener('dsh-any-background:conflict', conflict)
+    return () => window.removeEventListener('dsh-any-background:conflict', conflict)
+  }, [notify, t])
+
   // The same busy signal reaches the settings page and every open sidebar.
   // disabled gates native controls, inert also blocks canvas and drop targets.
   // Set the DOM property directly for both React 18 and 19.

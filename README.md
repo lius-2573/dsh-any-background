@@ -61,7 +61,7 @@ A **DeepSeek Harness** appearance plugin with custom theme colors, image, video 
 - **Video wallpaper** — Muted, looping, survives refreshes (persisted on disk + HTTP Range streaming), with one frame captured for the preview, color extraction and position editing.
 - **Position editor & layout modes** — Drag to pan, scroll or pinch to zoom, one-click reset; Fit / Fill / Stretch / Tile / Center. Image and video placements are stored separately and never overwrite each other.
 - **Generated backgrounds** — Mesh gradient, Shader or geometric patterns, with adjustable spread and intensity and a lockable seed.
-- **Wallpaper rotation** — Build a pool with the thumbnail picker, click a thumbnail to apply it directly, and rotate by shuffle or order on every refresh / hourly / daily / weekly; the cadence advances while the page stays open, not only on reload.
+- **Wallpaper rotation** — Keep up to 40 images per theme. Pick a thumbnail directly or rotate in order or at random on refresh, every 30 minutes, hourly, daily or weekly. Timers run while the page is open. An imported image can carry its own theme color; other images still use automatic extraction.
 - **URL wallpaper daily refresh** — A wallpaper applied from a URL can re-download itself on the day boundary, for sources that serve a new image over time.
 - **Day / night switch** — A single theme can switch between two appearance profiles on a schedule or with the OS. The pair bar takes precedence over these profile schedules when paired.
 
@@ -86,6 +86,7 @@ A **DeepSeek Harness** appearance plugin with custom theme colors, image, video 
 ### General
 
 - **File-based persistence** — Everything is stored under `~/.dsh/.dsh-any-background-data/`, not in `localStorage`.
+- **Multiple tabs** — Tabs in the same browser notify each other after a save. Returning to a tab also checks the host for changes. Independent settings merge; if two pages change the same setting from an old snapshot, the first saved value is kept. The other page shows a warning and loads the latest settings. Repeat that edit if you still want it.
 - **Bilingual UI** — Full Chinese / English interface following the host's locale.
 - **Theme watchdog** — Re-asserts the custom theme if the host resets it.
 
@@ -151,7 +152,7 @@ pnpm dsh web
 - **Filesystem**: the server half reads and writes only inside `<dsh home>/.dsh-any-background-data/` (config, wallpaper, rotation pool, video, font) and touches nothing outside it; config writes are atomic (temp file + rename). These files live on the real disk, so they are **outside generation restore — it neither captures nor rolls them back**; deleting the directory is a full plugin reset.
 - **Network**: applying a wallpaper or video URL and daily URL refresh (including URLs from imports) make outbound requests. Only import trusted themes. No telemetry.
 - **Shell / native**: none. No `child_process`, no native modules, no dynamically downloaded binaries.
-- **HTTP surface**: media, rotation, uploads and RPC share the host's `/dsh-any-background` prefix. No extra listening ports. Writes require authentication. `theme/upload` stages assets before atomically switching the configuration. Limits: 8 MB of import metadata, 100 MB per image or font, 2 GB per video and 30 pool items per side. Browser memory and JSON string limits also apply to large imports and exports.
+- **HTTP surface**: media, rotation, uploads and RPC share the host's `/dsh-any-background` prefix. No extra listening ports. Writes require authentication. `theme/upload` stages assets before atomically switching the configuration. Limits: 8 MB of import metadata, 100 MB per image or font, 2 GB per video and 40 pool items per side. Browser memory and JSON string limits also apply to large imports and exports.
 - **Restart required**: the first install needs a (re)start of `dsh web` to load the client bundle; settings changes afterwards apply live and persist automatically. Changing plugin version requires a restart to pick up the new `lib/client.js`.
 - **Tests & verification**: `pnpm run typecheck` (full tsc check), `pnpm run bundle` (tsdown emits `lib/`), and `npm test`, which starts the real host half and round-trips config writes, reads and profiles plus the upload fence. Visual changes go through two further paths: a local mock page that measures computed values, and real `dsh web` testing slider by slider.
 - **Known limitations**:
@@ -161,14 +162,13 @@ pnpm dsh web
 
 ## Changelog
 
-### 0.6.0
-- Pair light and dark exports and switch manually, with the OS or on a schedule. Back up both sides or export just one.
-- Batch-edit layout and rotation across themes. Select multiple pool images to override layout, exclude or re-include them in rotation. Navigation now wraps in narrow sidebars.
+### 0.6.2
+- Fix a stale tab reverting another page's settings or restoring deleted pool entries. A delayed save now carries only the changed fields. Syncing a tab does not advance a reload-based rotation.
+- Serialize media updates and check the file identity before selecting or removing a wallpaper. Restart the host after updating, then reload all open tabs; older tabs cannot save full snapshots over the new settings.
 
-### 0.5.5
-- Raise the minimum supported DSH build to `0.2.2-alpha.2`; remove earlier host adapters, declarations, and old-structure selector fallbacks.
-- Support DSH `0.3.0-rc.2`. Shorter version ranges and a matching `dsh-home-paths` dependency fix dshmarket incorrectly reporting DSH 0.3 as incompatible (#47).
-- Restore the Theme navigation icon, keep English tabs visible in narrow settings panels and fix invisible button text in default themes. Reduced motion now skips delays when switching pages. See the [host adaptation guide](docs/host-adaptation.md).
+### 0.6.1
+- Rotate up to 40 wallpapers per side. The new 30-minute interval counts from the last rotation and is available in batch settings.
+- Keep per-image theme colors on manual selection, automatic rotation, import and export. Upgrade and restart the host before using pools larger than 30 images.
 
 ## License
 

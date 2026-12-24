@@ -2261,11 +2261,12 @@ export function applyThemeColor(): void {
     // Video mode samples the frame snapshot through the video's own placement
     // state; the image slot's framing does not apply to the snapshot.
     const st = cfg.backgroundType === 'video' ? rVideoBgState() : rBgState()
+    const owner = cfg
     void extractWallpaperColor(url, st).then(hsl => {
       // A swap during the decode (upload / rotation) points every URL-keyed
       // cache at the new picture; only adopt the color when this wallpaper is
       // still the active one.
-      if (hsl && rWp() === url) {
+      if (hsl && owner === cfg && !rHasColor() && rWp() === url) {
         cfg.color = hsl
         // The listener runs before applyWp so the freshly registered skin and
         // the token pass below describe the same color.

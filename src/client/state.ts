@@ -1,6 +1,6 @@
 import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, UrlRefreshConfig } from './types'
 import { DEFAULT_TASK_HIGHLIGHT, normalizeTaskHighlight } from '../shared/task-highlight.ts'
-import { effectiveBgMode, itemOptions } from '../shared/rotation.ts'
+import { effectiveBgMode, itemOptions, MAX_ROTATION_ITEMS, isRotationInterval } from '../shared/rotation.ts'
 import type { PairState } from '../shared/themes.ts'
 
 export const DEFAULT_CONFIG: ThemeConfig = {
@@ -145,6 +145,7 @@ const MAX_BG_STATES = 60
 /** Content key of the wallpaper the current `bgState` describes. Host-supplied
  *  (sha256 prefix); null when the picture has no key (older host half / removal). */
 let activeBgKey: string | null = null
+export const rActiveBgKey = (): string | null => activeBgKey
 
 /** Point `bgState` at the framing recorded for `key` (issue #42). A picture with
  *  no entry starts from the default frame; `null` also resets — that is the old
@@ -261,6 +262,18 @@ export function rRotation(): RotationConfig {
   return r && typeof r === 'object'
     ? { ...DEFAULT_CONFIG.rotation, ...r, items: Array.isArray(r.items) ? r.items : [] }
     : { ...DEFAULT_CONFIG.rotation, items: [] }
+}
+/** A theme with curated colors should remember manual edits when returning
+ *  to this image. Don't pin auto-extracted colors on ordinary pool items. */
+export function setPickedColor(color: [number, number, number]): void {
+  cfg.color = color
+  if (cfg.backgroundType !== 'image') return
+  const rot = rRotation()
+  const index = rot.items.findIndex(it => it.file === rot.activeFile && it.color)
+  if (index < 0) return
+  const items = rot.items.slice()
+  items[index] = { ...items[index], color: [...color] }
+  cfg.rotation = { ...rot, items }
 }
 export function rUrlRefresh(): UrlRefreshConfig {
   const r = cfg.urlRefresh
@@ -385,13 +398,13 @@ function adoptRotation(raw: unknown): RotationConfig {
         const i = (it ?? {}) as Partial<RotationItem>
         return typeof i?.file === 'string' && /^[\w-]+\.(jpg|jpeg|png|gif|webp)$/i.test(i.file)
       })
-      .slice(0, 30)
+      .slice(0, MAX_ROTATION_ITEMS)
       .map(it => ({ file: it.file, thumb: typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= 65536 ? it.thumb : '', ...itemOptions(it) }))
     : []
   return {
     enabled: r.enabled === true,
     mode: r.mode === 'order' ? 'order' : 'shuffle',
-    interval: r.interval === 'reload' || r.interval === 'hourly' || r.interval === 'weekly' ? r.interval : 'daily',
+    interval: isRotationInterval(r.interval) ? r.interval : 'daily',
     current: Math.min(Math.max(0, items.length - 1), Math.max(0, Math.floor(num(r.current, 0)))),
     activeFile: items.find(it => it.file === r.activeFile)?.file ?? null,
     items,

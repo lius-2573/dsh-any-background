@@ -12,8 +12,18 @@ const BG_MODES = ['fit', 'fill', 'stretch', 'tile', 'center'] as const
 export type BgMode = typeof BG_MODES[number]
 const isBgMode = (value: unknown): value is BgMode => BG_MODES.includes(value as BgMode)
 
-interface StoredOptions { bgMode?: BgMode; excluded?: boolean }
-interface RotationItem extends StoredOptions { file: string; thumb: string }
+export const MAX_ROTATION_ITEMS = 40
+const INTERVALS = ['reload', 'halfHourly', 'hourly', 'daily', 'weekly'] as const
+export type RotationInterval = typeof INTERVALS[number]
+export const isRotationInterval = (value: unknown): value is RotationInterval => INTERVALS.includes(value as RotationInterval)
+
+interface StoredOptions {
+  bgMode?: BgMode
+  excluded?: boolean
+  /** Optional curated HSL. Ordinary pool images still use automatic extraction. */
+  color?: [number, number, number]
+}
+export interface RotationItem extends StoredOptions { file: string; thumb: string }
 
 /** Omitted fields are untouched. null and false explicitly clear their overrides. */
 export interface ItemOptions { bgMode?: BgMode | null; excluded?: boolean }
@@ -22,15 +32,19 @@ export interface ItemOptions { bgMode?: BgMode | null; excluded?: boolean }
 export function itemOptions(raw: unknown): StoredOptions {
   const options: StoredOptions = {}
   if (!raw || typeof raw !== 'object') return options
-  const { bgMode, excluded } = raw as ItemOptions
+  const { bgMode, excluded, color } = raw as StoredOptions
   if (isBgMode(bgMode)) options.bgMode = bgMode
   if (excluded === true) options.excluded = true
+  if (Array.isArray(color) && color.length === 3 && color.every(Number.isFinite)
+    && color[0] >= 0 && color[0] <= 360 && color[1] >= 0 && color[1] <= 1 && color[2] >= 0 && color[2] <= 1) {
+    options.color = [...color]
+  }
   return options
 }
 
 export function patchItems(items: RotationItem[], files: readonly string[], patch: ItemOptions): RotationItem[] {
   const selected = new Set(files)
-  const options = itemOptions(patch)
+  const options = itemOptions({ bgMode: patch?.bgMode, excluded: patch?.excluded })
   const next = structuredClone(items)
   for (const item of next) {
     if (!selected.has(item.file)) continue
@@ -57,7 +71,7 @@ export function effectiveBgMode(config: {
 export interface RotationCadence {
   enabled: boolean
   mode: 'shuffle' | 'order'
-  interval: 'reload' | 'hourly' | 'daily' | 'weekly'
+  interval: RotationInterval
   current: number
   items: ReadonlyArray<unknown>
   lastRotate: string | null
@@ -74,9 +88,7 @@ export function applyBatchPatch<T extends { bgMode: BgMode; rotation: RotationSe
   if (isBgMode(bgMode)) next.bgMode = bgMode
   if (typeof enabled === 'boolean') next.rotation.enabled = enabled
   if (mode === 'order' || mode === 'shuffle') next.rotation.mode = mode
-  if (interval === 'reload' || interval === 'hourly' || interval === 'daily' || interval === 'weekly') {
-    next.rotation.interval = interval
-  }
+  if (isRotationInterval(interval)) next.rotation.interval = interval
   return next
 }
 
@@ -99,6 +111,8 @@ export function rotationDue(rot: RotationCadence, now: Date = new Date()): boole
   if (rot.interval === 'reload') return true
   const last = rot.lastRotate !== null ? new Date(rot.lastRotate) : null
   if (last === null || isNaN(last.getTime())) return true
+  // An elapsed interval, not a wall-clock boundary: 10:29 must last until 10:59.
+  if (rot.interval === 'halfHourly') return now.getTime() - last.getTime() >= 30 * 60_000
   if (rot.interval === 'hourly') return hourKey(last) !== hourKey(now)
   if (rot.interval === 'daily') return last.toDateString() !== now.toDateString()
   return isoWeekKey(last) !== isoWeekKey(now)

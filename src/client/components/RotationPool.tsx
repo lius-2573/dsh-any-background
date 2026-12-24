@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import type { ItemOptions } from '../../shared/rotation'
+import { MAX_ROTATION_ITEMS, type ItemOptions } from '../../shared/rotation'
 import { cfg } from '../state'
 import type { BgMode, RotationConfig, ThemeSectionProps } from '../types'
 import { BatchField, BG_MODES, ROTATION_INTERVALS, ROTATION_MODES } from './BatchField'
@@ -93,7 +93,8 @@ export function RotationPool({ p, rotation, image, notify, busy, setWorking }: {
             </div>
           )
         })}
-        <button type="button" className="dab-thumb dab-thumb-add" title={t('rotAdd')} aria-label={t('rotAdd')}
+        <button type="button" className="dab-thumb dab-thumb-add" disabled={files.length >= MAX_ROTATION_ITEMS}
+          title={t(files.length >= MAX_ROTATION_ITEMS ? 'rotLimit' : 'rotAdd')} aria-label={t('rotAdd')}
           onClick={() => fileRef.current?.click()}>
           <PlusIcon size={16} />
         </button>
@@ -129,6 +130,7 @@ export function RotationPool({ p, rotation, image, notify, busy, setWorking }: {
       <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => {
         const images = Array.from(e.target.files ?? [])
         e.target.value = ''
+        if (images.length + files.length > MAX_ROTATION_ITEMS) return notify(t('rotLimit'), false)
         if (images.length) void update(() => p.addRotationItems(images))
       }} />
     </fieldset>
