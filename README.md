@@ -4,14 +4,14 @@
   <a href="https://www.npmjs.com/package/dsh-any-background"><img alt="npm version" src="https://img.shields.io/npm/v/dsh-any-background?color=4d6bfe"></a>
   <a href="https://www.npmjs.com/package/dsh-any-background"><img alt="npm monthly downloads" src="https://img.shields.io/npm/dm/dsh-any-background?color=4d6bfe"></a>
   <a href="https://github.com/Tkingxiao/dsh-any-background/blob/main/LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-4d6bfe"></a>
-  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="DSH 0.2.2-alpha.2 through 0.3.0" src="https://img.shields.io/badge/DSH-0.2.2--alpha.2%20~%200.3.0-4d6bfe" /></a>
+  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="DSH 0.3.0-rc.4 and 0.4.0-rc.1" src="https://img.shields.io/badge/DSH-0.3.0--rc.4%20%2B%200.4.0--rc.1-4d6bfe" /></a>
   <a href="https://github.com/topics/dsh-better-sidebar"><img alt="Plugin ecosystem: GitHub topic dsh-better-sidebar" src="https://img.shields.io/badge/plugin%20ecosystem-topic%20dsh--better--sidebar-4d6bfe" /></a><br /><br />
   <a href="https://github.com/Tkingxiao/dsh-any-background"><img src="https://img.shields.io/github/stars/Tkingxiao/dsh-any-background?style=social" alt="GitHub stars"></a>
 </p>
 
 English | [中文](README.zh.md)
 
-A **DeepSeek Harness** appearance plugin with custom theme colors, image, video and generated wallpapers, and opacity and blur controls for each surface. Supports **DSH `0.2.2-alpha.2` through `0.3.0`**.
+A **DeepSeek Harness** appearance plugin with paired themes, custom colors, image, video and generated wallpapers, and opacity and blur controls for each surface. Supports **DSH `0.2.2-alpha.2` through `0.3.0`, plus `0.4.0-rc.1`**.
 
 ---
 
@@ -92,7 +92,9 @@ A **DeepSeek Harness** appearance plugin with custom theme colors, image, video 
 
 ## Installation
 
-### Method 1: npm install (Recommended)
+**For this paired-theme fork**, install the `0.6.3` package built from this checkout, not the public `0.5.x` package or upstream GitHub repository. Before upgrading, export a v4 backup and keep the same DSH home. Restart the host and reload all open tabs after installation.
+
+### Method 1: public upstream package (single-theme version)
 
 ```sh
 # published on the npm registry
@@ -110,7 +112,7 @@ dsh web
 
 The plugin appears as a **"Theme"** section in Settings.
 
-### Method 2: npx (No Global Install)
+### Method 2: public upstream package via npx (no global install)
 
 ```sh
 npx @deepseek-ai/dsh plugin --profile web add dsh-any-background
@@ -122,24 +124,23 @@ npx @deepseek-ai/dsh web
 The `lib/` directory is committed, so installs need no build step. To rebuild after editing `src/`:
 
 ```sh
-git clone https://github.com/Tkingxiao/dsh-any-background.git
-cd dsh-any-background
-pnpm install
+# From this fork's checkout
+pnpm install --frozen-lockfile
 pnpm run bundle
-pnpm dsh plugin --profile web add "dsh-any-background"
-pnpm dsh web
+npm pack
 ```
 
 ## Compatibility
 
-- **[`dsh web`](https://github.com/deepseek-ai/deepseek-harness) supports `0.2.2-alpha.2` through `0.3.0` inclusive.** All `0.3.0` prereleases can load using the same adapter, including future alpha and RC builds. The first `0.3.1` prerelease and later versions are excluded.
+- **[`dsh web`](https://github.com/deepseek-ai/deepseek-harness) supports `0.2.2-alpha.2` through `0.3.0` inclusive, plus `0.4.0-rc.1` only.** This does not admit the `0.3.1` line or other `0.4` releases.
 - **Verified builds** (`dsh.compatibility.dshReleases`):
 
   | Host build | Facts folder | Notes |
   |---|---|---|
   | `0.2.2-alpha.2` ~ `0.2.2-rc.5` | `v0-2-2` | 7 registered builds; includes isolated web-host checks |
   | `0.2.3-alpha.1` ~ `0.2.3-alpha.4` | `v0-2-3` | 4 registered builds; alpha.4 has an isolated web-host run |
-  | `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2` | `v0-3-0` | pinned source and browser checks, plus isolated RC2 web testing |
+  | `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4` | `v0-3-0` | RC4 retains the scoped and loading lists; isolated RC2 web testing |
+  | `0.4.0-rc.1` | `v0-4-0` | installed-package source checks and browser fixture for grouped plugin navigation |
   | unrecognized line within the supported range | `unknown` | uses available public markers only |
 
 - **Adapter facts and verification limits**: release detection, module/slot contracts, HTTP admission, CSS/layout differences, historical web-host runs, and the reusable validation process are documented in the [host adaptation guide](docs/host-adaptation.md). React 18 and 19 are accepted; web smoke is not native desktop verification.
@@ -152,7 +153,7 @@ pnpm dsh web
 - **Filesystem**: the server half reads and writes only inside `<dsh home>/.dsh-any-background-data/` (config, wallpaper, rotation pool, video, font) and touches nothing outside it; config writes are atomic (temp file + rename). These files live on the real disk, so they are **outside generation restore — it neither captures nor rolls them back**; deleting the directory is a full plugin reset.
 - **Network**: applying a wallpaper or video URL and daily URL refresh (including URLs from imports) make outbound requests. Only import trusted themes. No telemetry.
 - **Shell / native**: none. No `child_process`, no native modules, no dynamically downloaded binaries.
-- **HTTP surface**: media, rotation, uploads and RPC share the host's `/dsh-any-background` prefix. No extra listening ports. Writes require authentication. `theme/upload` stages assets before atomically switching the configuration. Limits: 8 MB of import metadata, 100 MB per image or font, 2 GB per video and 40 pool items per side. Browser memory and JSON string limits also apply to large imports and exports.
+- **HTTP surface**: media, rotation, uploads and RPC share the host's `/dsh-any-background` prefix. No extra listening ports. On both RC hosts, RPC and uploads require the host owner; media GET/HEAD routes remain anonymous. `theme/upload` stages assets before atomically switching the configuration. Limits: 8 MB of import metadata, 100 MB per image or font, 2 GB per video and 40 pool items per side. Browser memory and JSON string limits also apply to large imports and exports.
 - **Restart required**: the first install needs a (re)start of `dsh web` to load the client bundle; settings changes afterwards apply live and persist automatically. Changing plugin version requires a restart to pick up the new `lib/client.js`.
 - **Tests & verification**: `pnpm run typecheck` (full tsc check), `pnpm run bundle` (tsdown emits `lib/`), and `npm test`, which starts the real host half and round-trips config writes, reads and profiles plus the upload fence. Visual changes go through two further paths: a local mock page that measures computed values, and real `dsh web` testing slider by slider.
 - **Known limitations**:
@@ -162,13 +163,13 @@ pnpm dsh web
 
 ## Changelog
 
+### 0.6.3
+- Support DSH `0.3.0-rc.4` and `0.4.0-rc.1` with separate plugin-manager surfaces and owner checks for RPC and all four uploads.
+- Keep the existing settings directory, light/dark pair, 40-image pools, batch editing, rotation and v4 import/export. No conversion is needed.
+
 ### 0.6.2
 - Fix a stale tab reverting another page's settings or restoring deleted pool entries. A delayed save now carries only the changed fields. Syncing a tab does not advance a reload-based rotation.
 - Serialize media updates and check the file identity before selecting or removing a wallpaper. Restart the host after updating, then reload all open tabs; older tabs cannot save full snapshots over the new settings.
-
-### 0.6.1
-- Rotate up to 40 wallpapers per side. The new 30-minute interval counts from the last rotation and is available in batch settings.
-- Keep per-image theme colors on manual selection, automatic rotation, import and export. Upgrade and restart the host before using pools larger than 30 images.
 
 ## License
 

@@ -23,20 +23,20 @@ export function panelBlurRule(selectors: string): string {
     'backdrop-filter:var(--dsh-any-blur-panel,none)}'
 }
 
-/** The plugin manager renders real and loading lists as direct ul children.
- * The underlay reads settings variables because this page can live outside the
- * settings dialog. Dialog descendants must escape the local stacking context. */
-export const PLUGIN_PAGE_FROST_RULE =
-  '[data-plugin-panel] [data-plugin-scope]>ul,[data-plugin-panel] [data-plugin-loading]>ul{' +
-  'position:relative;isolation:isolate;padding:8px;border-radius:14px}' +
-  '[data-plugin-panel] [data-plugin-scope]>ul:has([role="dialog"]),' +
-  '[data-plugin-panel] [data-plugin-loading]>ul:has([role="dialog"]){isolation:auto}' +
-  '[data-plugin-panel] [data-plugin-scope]>ul::before,' +
-  '[data-plugin-panel] [data-plugin-loading]>ul::before{' +
-  'content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;border-radius:inherit;' +
-  'background:var(--dsh-any-bg-settings-surface,var(--dsw-alias-bg-layer-2));' +
-  '-webkit-backdrop-filter:var(--dsh-any-blur-settings,none);' +
-  'backdrop-filter:var(--dsh-any-blur-settings,none)}'
+/** Paint only the underlay. Dialogs must escape the local stacking context,
+ * and full-width workspace groups must fit inside their scroll rail. */
+export function pluginPageFrostRule(...groups: string[]): string {
+  const targets = (suffix = '') => groups.map(group => `[data-plugin-panel] ${group}${suffix}`).join(',')
+  return `${targets()}{position:relative;isolation:isolate;box-sizing:border-box;padding:8px;border-radius:14px}` +
+    `${targets(':has([role="dialog"])')}{isolation:auto}` +
+    `${targets('::before')}{` +
+    'content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;border-radius:inherit;' +
+    'background:var(--dsh-any-bg-settings-surface,var(--dsw-alias-bg-layer-2));' +
+    '-webkit-backdrop-filter:var(--dsh-any-blur-settings,none);' +
+    'backdrop-filter:var(--dsh-any-blur-settings,none)}'
+}
+
+export const PLUGIN_PAGE_FROST_RULE = pluginPageFrostRule('[data-plugin-scope]>ul', '[data-plugin-loading]>ul')
 
 /** Non-MenuSurface popovers still consume this host alias. */
 export const MENU_FILL_TOKEN = '--dsw-specific-menu'

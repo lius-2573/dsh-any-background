@@ -10,9 +10,10 @@
 |---|---|---|---|
 | `0.2.2` | `0.2.2-alpha.2`、`0.2.2-alpha.3`、`0.2.2-rc.1` 至 `0.2.2-rc.5` | `v0-2-2` | 版本线源码核查；`rc.1`、`rc.5` 有隔离 web 宿主运行记录 |
 | `0.2.3` | `0.2.3-alpha.1` 至 `0.2.3-alpha.4` | `v0-2-3` | 源码与浏览器 CSS 核查；`alpha.4` 有隔离完整 web 宿主运行记录 |
-| `0.3.0` | `0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2` | `v0-3-0` | 固定源码核查与浏览器 fixture；RC2 有隔离安装版和源码版 Web 实测 |
+| `0.3.0` | `0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` | `v0-3-0` | 固定源码核查与浏览器 fixture；RC2 有隔离安装版和源码版 Web 实测，RC4 核对了安装包源码 |
+| `0.4.0` | `0.4.0-rc.1` | `v0-4-0` | 安装包源码与浏览器 fixture；插件管理页改为导航分组 |
 
-支持 `0.2.2-alpha.2` 至 `0.3.0` 正式版。`0.3.0` 的后续 alpha、RC 与其他同线构建由 `line` 路由共用该线 adapter；这不表示每个构建都单独跑过完整宿主测试。`0.3.1` 的首个预发布起由宿主和市场的范围检查拦截。范围内未识别的版本线使用 `unknown` adapter。
+保留 `0.2.2-alpha.2` 至 `0.3.0` 正式版的范围，额外精确放行 `0.4.0-rc.1`；不放行 `0.3.1` 线、其他 `0.4.0` 或更新版本。`line` 分类只决定同线构建的样式，不替代准入校验。未识别的版本线使用 `unknown` adapter。
 
 ## 入口与调用链
 
@@ -41,7 +42,7 @@ profile install anchor
 |---|---|---|
 | `/dsh-any-background` | JSON RPC channel，具体 endpoint 附加在路径后 | `required` |
 | `/dsh-any-background/video`、`/wallpaper`、`/rotation/file`、`/font` | 同源媒体与轮换文件读取 | `anonymous`，供浏览器媒体元素直接加载 |
-| `/dsh-any-background/video/upload`、`/wallpaper/upload`、`/font/upload` | 原始字节上传 | `required` |
+| `/dsh-any-background/video/upload`、`/wallpaper/upload`、`/font/upload`、`/theme/upload` | 视频、壁纸、字体和整套主题上传 | `required` |
 
 RPC 请求路径例如 `/dsh-any-background/dshAnyBackground/read`；JSON envelope 的 `method` 必须与 URL 尾段相同。RPC 只承载 JSON 与配置，大型媒体数据走独立上传路由。
 
@@ -49,7 +50,9 @@ RPC 请求路径例如 `/dsh-any-background/dshAnyBackground/read`；JSON envelo
 
 DSH `0.2.3-alpha.4` 不再提供 `connection.requestRejection`。因此 RPC 和上传路由声明 `auth: 'required'`，由 WebServer 执行 Host/Origin 与认证 peer 检查；媒体路由保持 `auth: 'anonymous'`，使普通 `<img>`、`<video>` 和字体请求可用。
 
-兼容围栏仅在旧 `requestRejection` 方法存在时调用它。若 WebServer 尚未提供 admitted peer，可使用 `connection.admit`；若 peer 已传入 handler，则不重复认证。DSH `0.3.0` 中 `admit` 属于 Connection API，不是 `webServer.admit()`。即使保留旧服务 fallback，也不能移除现代路由的 auth 声明。
+`auth: 'required'` 并不区分宿主 owner 与已认证的 `share-viewer`。两个目标 RC 的 WebServer 传入 peer 后，RPC 和四类上传均检查 `peer.principal.kind === 'owner'`，不重复认证；主体缺失或非 owner 时返回 403。连 `read` 也可能推进轮播，不能按方法名放开。无 peer 时优先使用 `connection.admit` 并检查其 peer；仅老服务不提供 `admit` 时才用 `requestRejection`。无任何认证能力返回 503。
+
+`0.4.0-rc.1` 将部分内部服务名从点号改成冒号（如 `connection:authentication`、`remote:<namespace>`）。本插件只注入公开 `connection`，在私有通道调用 `connection.rpc.call`，不注册或引用这些子服务，不需要双重注册。
 
 本仓 smoke 覆盖三种服务形状：WebServer 已传 admitted peer、旧 `requestRejection`、直接 `connection.admit`。完整宿主还应分别核对无凭证写入应为 401、有效凭证但外域 Origin 写入应为 403、正常 RPC/上传，以及匿名媒体读取。
 
@@ -88,6 +91,7 @@ DSH `0.2.3-alpha.4` 不再提供 `connection.requestRejection`。因此 RPC 和�
 - **`0.2.3`**：client 源码位置及 `DocumentStyles` pipeline 变化，但插件使用的公开 module IDs、root/`/client` resolution、settings/theme services 和 `data-plugin` ownership marker 保留。该插件没有启用宿主可选 CSS scoping。`alpha.3` macOS fullscreen fill 派生自既有 sidebar fill，已由侧栏透明度覆盖。
 - **`0.2.3-alpha.4`**：空侧栏可折叠，drawer 打开时使用 `transform:none`，固定浮层可越过 overflow 边界；插件保留该行为，只过滤宿主 underlay。Session rows 与 search headings 提供直接原生状态标记，搜索结果标签可能因版本不同而变化。
 - **`0.3.0`**：在 alpha.1、rc.1、rc.2 的固定源码 commit 核对了 AppFrame 顺序、rightbar anchor、层级、MenuSurface material、theme tokens、header/settings/sidebar slots、公开 module exports 和 `data-plugin` / `data-path` styles。RC2 新增可选 `settings.section.icon`，按 section id 匹配并拥有默认图标回退；最低版本 `0.2.2-alpha.2` 没有该插槽。默认主题的 `--dsw-alias-brand-text` 可与 `--dsw-alias-brand-primary` 同色，插件按钮使用 `--dsw-alias-label-primary-inverted`，浏览器支持时按实际底色取对比色。WebServer 将 admitted peer 传给 handler；`Connection.admit` 是 Connection API，不是 WebServer 方法。
+- **`0.3.0-rc.4` → `0.4.0-rc.1`**：原 `PluginManagerPage.tsx` 的 `scope/loading > ul` 在新版改为 `MyPluginsWorkspace.tsx` 的 `[data-plugin-scroll-list] > [data-mine-group]`。每个分组用 `::before` 磨砂，内含对话框时解除隔离；新分组宽 100%，边距算入盒宽。搜索结果移至 `SearchResultItem.tsx`，仍由 heading 的直接 slot 渲染主状态点，不放宽 `:has`。设置、右侧栏、主题、菜单材质和布局锚点沿用既有契约。
 
 任务状态高亮按宿主原生 row state 工作，不根据 selection 或任意后代节点猜测。目标是未读完成项和待处理/错误通知；确认已读或处理通知后撤销。共享 selector 使用 session row 的直接前导 slot，以及 search heading 对应的直接结构。完整产品语义见[产品决策摘要](product-decisions.md)。
 
@@ -111,7 +115,7 @@ PR #44 的行内代码回归是跨版本 CSS fixture：行内代码不独立施�
 
 宿主提供 `engines.dsh` 时，该字段是实际 loader gate；准入比较包含 prerelease。Exact build 清单需与 classifier 和 manifest 同步；六条 DSH client peer ranges 与 lockfile specifiers 也要同步，但它们不能替代 `engines.dsh` gate。`dsh.compatibility.dshReleases` 是逐构建兼容记录，不能替代源码验证。
 
-当前范围为 `>=0.2.2-alpha.2 <0.2.3-0 || >=0.2.3-0 <0.3.0-0 || >=0.3.0-0 <0.3.1-0`，包含 0.3.0 的全部预发布与正式版，拒绝 0.3.1-0 起的预发布和正式版。短声明也避免 dshmarket 丢弃超过 256 字符的范围后误读依赖版本（#47）。`dsh-home-paths` 是普通依赖，市场会独立检查它，因此与加载范围同步。安装或更新插件后要重启 DSH，因为兼容检查在 profile 组装时执行，新的客户端 bundle 也需重新加载。
+当前范围为 `>=0.2.2-alpha.2 <0.2.3-0 || >=0.2.3-0 <0.3.0-0 || >=0.3.0-0 <0.3.1-0 || 0.4.0-rc.1`。短声明也避免 dshmarket 丢弃超过 256 字符的范围后误读依赖版本（#47）。`dsh-home-paths` 是普通依赖，市场会独立检查它，因此与加载范围同步。安装或更新插件后要重启 DSH，因为兼容检查在 profile 组装时执行，新的客户端 bundle 也需重新加载。`0.6.2` 的配置、配对媒体、批量设置及 v4 导出格式不变，升级前可先备份，升级后沿用原 DSH 主目录。
 
 ## 验证流程与边界
 
@@ -127,7 +131,15 @@ npm pack --dry-run --json
 
 `npm test` 会先 bundle，再检查精确版本路由与 unknown fallback、state behavior、持久化/profile round trip、上传策略，以及 admitted-peer、legacy-fence、direct-admission 三种 service mode。测试运行构建后的 Node half 和真实本地 HTTP server，但注入的宿主 context 是 test double，并使用临时数据目录；它不是完整 DSH 进程。`npm pack --dry-run --json` 检查实际发布白名单。
 
-源码和浏览器核查需先将 `$HOST_ROOT` 设为待核对 tag 的 `deepseek-harness` checkout：
+核对两个 RC 的已安装 npm 包时，参数分别指向 **`@deepseek-ai/dsh` 包目录**。这是只读源码核查，不加载宿主。RC4 的静态客户端 store 由 Web 前端提供，不要求单独的 Node 包。浏览器回归可用 `DAB_PLAYWRIGHT` 指向含 `playwright-core` 的依赖根目录、`DAB_CHROMIUM` 指向可执行文件；两个命令均使用模拟宿主和临时数据。
+
+```sh
+node scripts/host-source-check.mjs --installed "$DSH_RC4" "$DSH_RC1"
+node scripts/smoke.mjs --browser --rc4
+node scripts/smoke.mjs --browser
+```
+
+历史 tag 的源码和浏览器核查需先将 `$HOST_ROOT` 设为待核对 tag 的 `deepseek-harness` checkout：
 
 ```powershell
 $HOST_ROOT = "<host-source-root>"
@@ -136,10 +148,11 @@ node scripts/host-source-check.mjs $HOST_ROOT
 node scripts/compat-browser-check.mjs $HOST_ROOT $OUT
 ```
 
-仓库内 `host-source-check.mjs` 固定核对 `0.3.0` 的 alpha.1（`741a7ae1`）、rc.1（`bb6cdc38`）、rc.2（`3c8592f5`）；可传 `HEAD` 核对标签后的同版本检出。浏览器检查按 `SUPPORTED_RELEASES` 读取真实宿主 CSS 与插件函数，目前覆盖 14 个登记 tag、41 个 layout cases、四种设置宽度、双语导航、按钮对比度、MenuSurface paint、wallpaper-root lifecycle 和 inline-code regression。它是浏览器 fixture，不是完整宿主启动。
+仓库内 `host-source-check.mjs` 固定核对 `0.3.0` 的 alpha.1（`741a7ae1`）、rc.1（`bb6cdc38`）、rc.2（`3c8592f5`）；可传 `HEAD` 核对标签后的同版本检出。`compat-browser-check.mjs` 按 `SUPPORTED_RELEASES` 读取宿主 CSS 与插件函数，需要全部登记 tag，覆盖四种设置宽度、双语导航、按钮对比度、MenuSurface paint、wallpaper-root lifecycle 和 inline-code regression。它是浏览器 fixture，不是完整宿主启动。
 
 ### 已有验证结论
 
+- `0.6.3` 在两个目标 RC 的模拟 profile 下运行构建后的双 bundle 和本地 HTTP。Chromium 143 检查分线插件页磨砂与对话框、亮暗配对、系统切换、批量设置、v4 导出恢复、跨页保存和两种表面 × 双语 × 四种宽度。未用这些结果代替真实宿主检查。
 - DSH `0.2.2-rc.1` 与 `0.2.2-rc.5` 有隔离 web-host 检查，验证了准入与 RPC/config 或 upload 行为；未做完整像素级 blur 审核。
 - DSH `0.2.3-alpha.1` 至 `alpha.3` 做过源码核查；`alpha.3` 另有基于目标宿主 CSS 的浏览器检查。这些不构成完整宿主运行证明。
 - DSH `0.2.3-alpha.4` 有隔离 web-host 运行，覆盖宿主 React 19 runtime、设置交互、持久化/刷新、上传/媒体和 401/403。任务状态渲染使用 native-owner 合成事件，不证明真实模型生成或远端审批往返。

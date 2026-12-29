@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, resolve } from 'node:path'
+import semver from 'semver'
 
 const host = resolve(process.argv[2] ?? '')
 assert.ok(process.argv[2], 'expected <host-root>')
@@ -13,7 +15,12 @@ const baselines = [
   ['0.3.0-rc.1', 'bb6cdc38265d7e445b9ae6e18ff025cc918a9b87'],
   ['0.3.0-rc.2', '3c8592f5417a5cb74e52832ac656260f3a3b58ee'],
 ]
-for (const [version, expected] of baselines) {
+const installed = process.argv[2] === '--installed'
+if (installed) {
+  assert.ok(process.argv[3], 'expected --installed <@deepseek-ai/dsh directory> [...]')
+  for (const dir of process.argv.slice(3)) checkInstallation(resolve(dir))
+}
+for (const [version, expected] of installed ? [] : baselines) {
   const ref = 'dsh-v' + version
   const sha = git('rev-parse', `${ref}^{commit}`)
   assert.equal(sha, expected, ref)
@@ -21,10 +28,32 @@ for (const [version, expected] of baselines) {
   checkSource(ref, sha, version)
 }
 // Allow the caller to check a post-tag checkout reporting the same version.
-if (process.argv[3]) checkSource(process.argv[3], git('rev-parse', `${process.argv[3]}^{commit}`), baselines.at(-1)[0])
+if (!installed && process.argv[3]) checkSource(process.argv[3], git('rev-parse', `${process.argv[3]}^{commit}`), baselines.at(-1)[0])
 
-function checkSource(ref, sha, version) {
-  const source = path => git('show', `${sha}:${path}`)
+// A global npm installation can nest packages under dsh; a local one can
+// hoist them. Resolve from the CLI anchor without loading any host plugins.
+function checkInstallation(dir) {
+  const require = createRequire(resolve(dir, 'package.json'))
+  const { name, version } = require('./package.json')
+  assert.equal(name, '@deepseek-ai/dsh')
+  assert.ok(['0.3.0-rc.4', '0.4.0-rc.1'].includes(version), `unsupported installed fixture: ${version}`)
+  assert.equal(manifest.dsh.compatibility.dshReleases[version], 'compatible')
+  for (const dependency of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-home-paths']) {
+    const range = manifest.dependencies[dependency] ?? manifest.peerDependencies[dependency]
+    assert.ok(semver.satisfies(require(`${dependency}/package.json`).version, range), dependency)
+  }
+  const source = path => {
+    if (path === 'apps/cli/package.json') return readFileSync(resolve(dir, 'package.json'), 'utf8')
+    const [, family, pkg, file] = path.match(/^packages\/(client|boot|host)\/([^/]+)\/(.+)$/)
+    const id = `@deepseek-ai/dsh-${family === 'boot' ? '' : family + '-'}${pkg}`
+    const anchor = require.resolve(`${id}/package.json`)
+    assert.equal(require(anchor).version, version, id)
+    return readFileSync(resolve(dirname(anchor), file), 'utf8')
+  }
+  checkSource('installed', version, version, source)
+}
+
+function checkSource(ref, sha, version, source = path => git('show', `${sha}:${path}`)) {
   const client = path => source(`packages/client/${path}`)
   const gate = source('packages/boot/app-boot/src/plugin-compatibility.ts')
   assert.match(gate, /includePrerelease: true/)
@@ -32,17 +61,28 @@ function checkSource(ref, sha, version) {
   for (const path of ['apps/cli/package.json', 'packages/boot/app-boot/package.json']) {
     assert.equal(JSON.parse(source(path)).version, version, path)
   }
+  // The RC4 web frontend statically links store without a separate npm module.
+  const bundledStore = installed && version === '0.3.0-rc.4'
   for (const pkg of ['store', 'locale', 'connection', 'ui-settings', 'ui-theme', 'ui-sidebar-right']) {
+    if (pkg === 'store' && bundledStore) continue
     const pkgManifest = JSON.parse(source(`packages/client/${pkg}/package.json`))
     assert.ok(pkgManifest.exports['.'], `${pkg}: public root export`)
     if (pkg !== 'store') assert.ok(pkgManifest.exports['./client'], `${pkg}: public client export`)
     else assert.equal(pkgManifest.exports['./client'], undefined, 'store is a static library with a root-only public entry')
   }
-  assert.match(client('store/src/index.ts'), /export \* from '\.\/client\/index.ts'/)
-  assert.match(client('store/src/client/index.ts'), /create\(scopeKey\?: string\)/)
+  if (bundledStore) console.log('RC4: verify the statically linked client store in the web host, not via Node exports')
+  else {
+    assert.match(client('store/src/index.ts'), /export \* from '\.\/client\/index.ts'/)
+    assert.match(client('store/src/client/index.ts'), /create\(scopeKey\?: string\)/)
+  }
   assert.match(client('modules/src/client/system.ts'), /private resolveModuleId/)
   assert.match(client('connection/src/client/rpc.ts'), /async call\(channel, endpoint, payload/)
   assert.match(client('connection/src/rpc-host.ts'), /admit\(request: ConnectionTrustRequest\): PeerAdmission/)
+  if (installed) {
+    assert.match(client('connection/src/client/index.ts'), /ctx\.provide\('connection', handle\)/)
+    assert.match(client('connection/src/rpc-host.ts'), /new Peer\(ctx, \{ principal: \{ kind: 'owner' \}/)
+    assert.match(client('connection/src/peer.ts'), /readonly principal: Principal/)
+  }
   const web = source('packages/host/webserver/src/index.ts')
   assert.match(web, /await responder.handler\(req, res, admission.peer\)/)
   assert.match(web, /auth\?: WebAuthenticationRule/)
@@ -74,7 +114,13 @@ function checkSource(ref, sha, version) {
   assert.match(client('ui-primitives/src/client/MenuSurface.module.css'), /\.material\s*\{[^}]*z-index: -1;[^}]*background: var\(--dsw-menu-surface-fill\);[^}]*backdrop-filter: var\(--dsw-menu-backdrop-filter\)/)
   const manager = client('ui-plugin-manager/src/client/PluginManagerPage.tsx')
   assert.match(manager, /data-plugin-panel/)
-  assert.match(manager, /data-plugin-scope="global".*?<ul className=\{css\.cards\}/s)
-  assert.match(manager, /data-plugin-loading.*?<ul className=\{css\.cards\}/s)
+  if (version === '0.4.0-rc.1') {
+    const workspace = client('ui-plugin-manager/src/client/MyPluginsWorkspace.tsx')
+    assert.match(workspace, /data-plugin-scroll-list.*?<section [^>]*data-mine-group=/s)
+    assert.match(client('ui-workspace/src/client/rows/SearchResultItem.tsx'), /css\.searchResultHeading.*?css\.slot.*?<SessionStatusDots/s)
+  } else {
+    assert.match(manager, /data-plugin-scope="global".*?<ul className=\{css\.cards\}/s)
+    assert.match(manager, /data-plugin-loading.*?<ul className=\{css\.cards\}/s)
+  }
   console.log(`host source: PASS - ${ref} ${sha}; public exports, services, slots, tokens, layout and HTTP admission`)
 }

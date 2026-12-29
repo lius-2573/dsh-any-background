@@ -29,7 +29,10 @@ const RPC_PATH = '/dsh-any-background'
 const NS = 'dshAnyBackground'
 const legacy = process.argv.includes('--legacy-auth')
 const directAdmission = process.argv.includes('--admit-auth')
-const admittedPeer = legacy || directAdmission ? undefined : { id: 'webserver-admitted-peer' }
+const version = process.argv.includes('--rc4') ? '0.3.0-rc.4' : legacy ? '0.3.0-rc.2' : '0.4.0-rc.1'
+const owner = { id: 'browser', principal: { kind: 'owner' } }
+const viewer = { id: 'viewer', principal: { kind: 'share-viewer' } }
+const admittedPeer = legacy || directAdmission ? undefined : owner
 let admissionCalls = 0
 
 const warnings = []
@@ -38,18 +41,19 @@ console.warn = (...args) => { warnings.push(args.join(' ')) }
 
 const routes = new Map()
 const installAnchor = join(sandbox, 'package.json')
-writeFileSync(installAnchor, JSON.stringify({ name: directAdmission ? 'custom-composition' : '@deepseek-ai/dsh', version: '0.3.0-rc.2' }))
+writeFileSync(installAnchor, JSON.stringify({ name: directAdmission ? 'custom-composition' : '@deepseek-ai/dsh', version }))
 const ctx = {
   ...(legacy ? { profileContext: { installAnchor } } : { get: key => key === 'profileContext' ? { installAnchor } : undefined }),
   inject: (_deps, cb) => cb({
     effect: (fn) => { fn() },
     connection: legacy
       ? { requestRejection: req => req.headers['x-smoke-reject'] === '1' ? 403 : undefined }
-      : { admit: req => {
+      : { requestRejection: () => assert.fail('admit must take precedence over an identity-free fence'), admit: req => {
         admissionCalls++
         assert.equal(directAdmission, true, 'already admitted WebServer requests must not reauthenticate')
         const rejection = Number(req.headers['x-smoke-reject'])
-        return [401, 403, 503].includes(rejection) ? { rejection } : { peer: { id: 'direct-peer' } }
+        if ([401, 403, 503].includes(rejection)) return { rejection }
+        return { peer: req.headers['x-smoke-reject'] === 'viewer' ? viewer : owner }
       } },
     webServer: {
       register: (route) => {
@@ -105,23 +109,32 @@ async function replaceConfig({ scope, config }) {
 }
 
 try {
-  if (legacy || directAdmission) {
-    for (const route of [RPC_PATH, '/dsh-any-background/wallpaper/upload', '/dsh-any-background/video/upload', '/dsh-any-background/font/upload', '/dsh-any-background/theme/upload']) {
-      const rejectedServer = createServer((req, res) => { void routes.get(route).handler(req, res) })
-      await new Promise(resolve => rejectedServer.listen(0, '127.0.0.1', resolve))
-      try {
-        for (const status of directAdmission ? [401, 403, 503] : [403]) {
-          const denied = await fetch(`http://127.0.0.1:${rejectedServer.address().port}${route}`, {
-            method: 'POST', headers: { 'x-smoke-reject': legacy ? '1' : String(status) },
-          })
-          assert.equal(denied.status, status, `${route}: request admission remains enforced`)
-        }
-      } finally { await new Promise(resolve => rejectedServer.close(resolve)) }
-    }
+  // Test principals are supplied by the fake host only, never by the RPC body.
+  const denials = legacy ? [['1', 403]] : directAdmission
+    ? [['401', 401], ['403', 403], ['503', 503], ['viewer', 403]]
+    : [['viewer', 403], ['missing-principal', 403]]
+  for (const route of routes.values()) {
+    if (route.auth !== 'required') continue
+    const rejectedServer = createServer((req, res) => {
+      const peer = admittedPeer && (req.headers['x-smoke-reject'] === 'viewer' ? viewer : { id: 'malformed' })
+      void route.handler(req, res, peer)
+    })
+    await new Promise(resolve => rejectedServer.listen(0, '127.0.0.1', resolve))
+    try {
+      for (const [reason, status] of denials) {
+        const path = route.path === RPC_PATH ? `${RPC_PATH}/${NS}/read` : route.path
+        const denied = await fetch(`http://127.0.0.1:${rejectedServer.address().port}${path}`, {
+          method: 'POST', headers: { 'x-smoke-reject': reason },
+          body: JSON.stringify({ type: 'client-request', rpcId: 'denied', method: `${NS}/read`, payload: owner }),
+        })
+        assert.equal(denied.status, status, `${path}: ${reason} must be refused before handling the body`)
+      }
+    } finally { await new Promise(resolve => rejectedServer.close(resolve)) }
   }
+  assert.equal(existsSync(configFile), false, 'a denied read must not materialize or rotate a theme')
   // 1. A fresh home materializes defaults, including the「标题栏」keys.
   const first = await rpc('read', {})
-  assert.deepEqual(first.host, directAdmission ? { version: null, channel: 'unknown' } : { version: '0.3.0-rc.2', channel: '0.3.0' },
+  assert.deepEqual(first.host, directAdmission ? { version: null, channel: 'unknown' } : { version, channel: version.split('-')[0] },
     'use the DSH install anchor, never a custom manifest version or the home directory name')
   assert.equal(first.firstRun, true, 'first read should report firstRun')
   assert.equal(first.config.blurs.headerBar, 30, 'default blurs.headerBar')
@@ -479,7 +492,7 @@ try {
   if (process.argv.includes('--browser')) {
     assert.equal((await uploadThemes(fullPair.scope, emptyTheme, [])).status, 200)
     const { checkThemeUi } = await import('./theme-browser-check.mjs')
-    await checkThemeUi({ origin: `http://127.0.0.1:${port}`, onDisk })
+    await checkThemeUi({ origin: `http://127.0.0.1:${port}`, onDisk, host: first.host })
   }
 
   // 7. The sanitizer must not call any of these keys unknown — that warning is
@@ -556,7 +569,7 @@ try {
   )
 
   if (!legacy) assert.equal(admissionCalls > 0, directAdmission, 'direct admission only runs without a WebServer peer')
-  originalWarn(`smoke: PASS (${legacy ? 'requestRejection' : directAdmission ? 'connection.admit' : 'WebServer admitted peer'}) — settings, profiles, paired imports, rollback, batch edits, rotation, uploads, version gate`)
+  originalWarn(`smoke: PASS (${first.host.version ?? 'custom'}, ${legacy ? 'requestRejection' : directAdmission ? 'connection.admit' : 'WebServer admitted peer'}) — admission, settings, profiles, paired imports, rollback, batch edits, rotation, uploads, version gate`)
 } finally {
   console.warn = originalWarn
   await new Promise(resolve => server.close(resolve))

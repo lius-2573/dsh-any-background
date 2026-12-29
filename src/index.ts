@@ -1940,15 +1940,21 @@ export function apply(ctx: any): void {
   // service's own context), mirroring the working `/api` route. Modern hosts
   // authenticate in WebServer and pass the admitted peer to the handler.
   ctx.inject(['connection', 'webServer'], (webCtx: any) => {
+    // Route auth verifies the connection, not ownership of this host's files.
+    // Even `read` can advance the wallpaper pool. Prefer the admitted peer;
+    // only a legacy connection with no peer API uses the rejection-only fence.
+    const ownerRejection = (peer: unknown): number | undefined => {
+      const principal = (peer as { principal?: { kind?: unknown } } | null)?.principal
+      return principal?.kind === 'owner' ? undefined : 403
+    }
     const requestRejection = (req: any, peer: unknown): number | undefined => {
-      if (peer !== undefined) return undefined
-      if (typeof webCtx.connection.requestRejection === 'function') return webCtx.connection.requestRejection(req)
+      if (peer !== undefined) return ownerRejection(peer)
       if (typeof webCtx.connection.admit === 'function') {
         const admission = webCtx.connection.admit(req)
-        return 'rejection' in admission ? admission.rejection : undefined
+        return 'rejection' in admission ? admission.rejection : ownerRejection(admission.peer)
       }
-      // Custom compositions without either capability still use route auth.
-      return undefined
+      if (typeof webCtx.connection.requestRejection === 'function') return webCtx.connection.requestRejection(req)
+      return 503 // No admitted peer and no authentication capability.
     }
     webCtx.effect(
       () => webCtx.webServer.register({

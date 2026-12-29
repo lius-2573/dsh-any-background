@@ -138,8 +138,10 @@ try {
       code: execFileSync('git', ['show', `${tag}:${rowsFilename}`], { cwd: hostRoot }), cssModules: { pattern: '[hash]_[local]' } })
     const rowClasses = Object.fromEntries(Object.entries(rows.exports).map(([name, value]) => [name, value.name]))
     const rowSource = execFileSync('git', ['show', `${tag}:${rowsFilename.replace('.module.css', '.tsx')}`], { cwd: hostRoot, encoding: 'utf8' })
-    const searchTag = rowSource.match(/export function SearchResultItem[\s\S]*?return\s*\(\s*<(button|div)/)?.[1]
-    assert.ok(searchTag, `${tag}: search row element is read from native Rows.tsx`)
+    const searchSource = rowSource.includes('export function SearchResultItem') ? rowSource
+      : execFileSync('git', ['show', `${tag}:packages/client/ui-workspace/src/client/rows/SearchResultItem.tsx`], { cwd: hostRoot, encoding: 'utf8' })
+    const searchTag = searchSource.match(/export function SearchResultItem[\s\S]*?(?:return|const ownRow =)\s*\(\s*<(button|div)/)?.[1]
+    assert.ok(searchTag, `${tag}: search row element is read from the host's SearchResultItem`)
     const dotPath = execFileSync('git', ['ls-tree', '-r', '--name-only', tag, 'packages/client/ui-primitives/src'], { cwd: hostRoot, encoding: 'utf8' })
       .split(/\r?\n/).find(path => path.endsWith('/StateDot.tsx'))
     assert.ok(dotPath, `${tag}: native StateDot source exists`)
@@ -298,7 +300,7 @@ try {
           assert.ok(sample.matchingSearch && sample.unchangedGeometry && sample.otherUntouched && sample.marked && sample.distinctStates, `${tag}: scoped status paint`)
         }
         assert.ok(measured.switched && measured.highlightCleared, `${tag}: resolved status / zero restores host paint`)
-        if ((release === '0.2.3-alpha.4' || channel === '0.3.0') && drawer) {
+        if ((release === '0.2.3-alpha.4' || channel === '0.3.0' || channel === '0.4.0') && drawer) {
           assert.equal(measured.active.sidebarTransform, 'none', `${tag}: open drawer must not trap fixed popovers`)
           assert.equal(measured.active.popupEscapes, true, 'fixed popover remains visible past the frosted drawer edge')
         }

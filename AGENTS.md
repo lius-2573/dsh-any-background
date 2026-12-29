@@ -114,6 +114,8 @@ v0.5.3 核对 0.2.3-alpha.4 完整宿主时发现 `connection.requestRejection` 
 不可无条件调用，也不可通过开放写入来规避。`npm test` 两种服务替身各跑一次；真宿主再验
 无凭证写入 401、带有效 cookie 的外域 Origin 403、正常 RPC/上传与媒体加载。
 
+v0.6.3（DSH 0.3.0-rc.4 / 0.4.0-rc.1）：`auth:'required'` 验证的是已认证 peer，不代表它是宿主 owner。RPC（`read` 也可能推进轮换）与四类上传都要先验证 `peer.principal.kind === 'owner'`；无 peer 时优先 `connection.admit`，只有不提供该接口的旧宿主才退回 `requestRejection`。不要从请求体认领身份。`scripts/smoke.mjs` 逐路由验证 viewer 被拒、畸形 peer 被拒、已认证不重复验证。
+
 **测试注意**：端点格式是 `dshAnyBackground/<method>`，**URL 尾段和 envelope 的 `method` 两处都要**，
 写成裸方法名会得到 `unknown endpoint`（曾实际触发）。
 
@@ -126,7 +128,7 @@ v0.5.3 核对 0.2.3-alpha.4 完整宿主时发现 `connection.requestRejection` 
 原样存成 importer 的 `specifier`，而 publish 作业跑的是 `pnpm install --frozen-lockfile`：范围加了、
 锁没重算，CI 就会**先建好 GitHub release、再让 npm 发布静默失败**（`b25114a`、v0.5.1 各踩一次，
 第二次就是本次审核抓到的）。改完由 `npm test` 机检（`scripts/smoke.mjs` 第 8 步：每处都要点名每个
-已核对构建、都留着不设上界的尾巴，并逐条比对锁里的 `specifier` 与 `package.json` 相等）。宿主**只对前缀是 `@deepseek-ai/dsh` / `dsh-*` 的 peer**
+已核对构建、保留明确的准入边界，并逐条比对锁里的 `specifier` 与 `package.json` 相等）。宿主**只对前缀是 `@deepseek-ai/dsh` / `dsh-*` 的 peer**
 做门禁（`packages/boot/app-boot/src/plugin-compatibility.ts`，`semver.satisfies(…, {includePrerelease:true})`）
 —— `@deepseek-ai/cordis`、`react`、`dsh-better-sidebar` 不参与，不要计入。
 
@@ -138,7 +140,7 @@ v0.5.3 核对 0.2.3-alpha.4 完整宿主时发现 `connection.requestRejection` 
 `dsh.compatibility.dshReleases` 在宿主产物里**没有任何消费者**（0.2.2-alpha.2 全量 grep 0 命中）：
 它是给人看的记录，不是门禁输入，值沿用 `compatible`，"怎么验证的"写进 README 兼容性表和适配器注释里。
 
-**门禁规则**：当前范围包含 `0.2.2-alpha.2` 至 `0.3.0`，拒绝 `0.3.1-0` 起的所有版本。范围用短分支区间，每个预发布线显式起算，避免 npm 对未命名 prerelease tuple 的默认拒绝；不要把区间写回超长枚举或隐式 `<=0.3.0`。范围要同时通过 npm 默认规则、`includePrerelease:true` 的宿主与 dshmarket，普通 `dsh-home-paths` 依赖也会被市场检查，必须同范围。只有明确调整策略才改边界，并同步更新版本登记、适配内容、README、记录和 lock specifier。
+**门禁规则**：当前范围包含 `0.2.2-alpha.2` 至 `0.3.0`，另精确放行 `0.4.0-rc.1`。范围用短分支区间，每个预发布线显式起算，避免 npm 对未命名 prerelease tuple 的默认拒绝；不要把区间写回超长枚举或隐式 `<=0.3.0`。范围要同时通过 npm 默认规则、`includePrerelease:true` 的宿主与 dshmarket，普通 `dsh-home-paths` 依赖也会被市场检查，必须同范围。只有明确调整策略才改边界，并同步更新版本登记、适配内容、README、记录和 lock specifier。
 装/更新插件后必须重启宿主（门禁在**组装 profile 时**跑，不在更新时跑）—— 这条要写进 issue 回复。
 
 ### D. 版本事实隔离
@@ -492,6 +494,7 @@ boot 把旧单槽收养给当前图（`serverRotated` 为真时旧槽属于上�
 
 | 你改了这个 | 必须同时检查 |
 |---|---|
+| WebServer / Connection / 新 RPC 或上传 | §2-B：owner 正常、viewer 与缺失主体拒绝，直接 admit 和旧围栏；两版 `node scripts/smoke.mjs --browser`（RC4 加 `--rc4`）核对实际使用的插件管理页分组与模态撤隔离 |
 | 配置保存或媒体更新 | §2-U：同侧两页交错写、失焦冲刷、过期冲突、读回不推进 `reload`、池增删后旧索引不误删；客户端的保存基线要包含专用 RPC 已提交的修改 |
 | 任何配置键（增/改名/改默认） | §2-A 五处 + `scripts/smoke.mjs` 断言 + `utils/presets.ts` 是否要带 + i18n 标签 + `ProfileAppearance`（要不要进 Profile） |
 | 一条 CSS 规则（`wallpaper.ts` 常量） | `styles.ts` 里的**位置**（谁该赢）、优先级、`0` 与"未设置"两种取值各画出什么（§E 第 2 行） |
@@ -585,7 +588,7 @@ boot 把旧单槽收养给当前图（`serverRotated` 为真时旧槽属于上�
 ## 5. 红线（每一条都对应一次已发生的返工）
 
 1. 不在样式 / 逻辑代码里比较版本号；只问 adapter。
-2. 保持 `0.2.2-alpha.2` 至 `0.3.0` 的明确边界；预发布线显式起算，修改边界须同步宿主、npm、市场、文档与 lock。
+2. 保持 `0.2.2-alpha.2` 至 `0.3.0` 和单独 `0.4.0-rc.1` 的明确边界；预发布线显式起算，修改边界须同步宿主、npm、市场、文档与 lock。
 3. 不把 `backdrop-filter` 直接压在宿主部件上。
 4. 不发指向未设置变量的声明（宁可不发）。
 5. 不为了"看起来对"引入会改变部件状态的门控（`:has()` 撤霜那类）。

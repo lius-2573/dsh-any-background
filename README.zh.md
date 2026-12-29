@@ -4,14 +4,14 @@
   <a href="https://www.npmjs.com/package/dsh-any-background"><img alt="npm 版本" src="https://img.shields.io/npm/v/dsh-any-background?color=4d6bfe"></a>
   <a href="https://www.npmjs.com/package/dsh-any-background"><img alt="npm 月下载量" src="https://img.shields.io/npm/dm/dsh-any-background?color=4d6bfe"></a>
   <a href="https://github.com/Tkingxiao/dsh-any-background/blob/main/LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-4d6bfe"></a>
-  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="支持 DSH 0.2.2-alpha.2 至 0.3.0" src="https://img.shields.io/badge/DSH-0.2.2--alpha.2%20~%200.3.0-4d6bfe" /></a>
+  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="支持 DSH 0.3.0-rc.4 和 0.4.0-rc.1" src="https://img.shields.io/badge/DSH-0.3.0--rc.4%20%2B%200.4.0--rc.1-4d6bfe" /></a>
   <a href="https://github.com/topics/dsh-better-sidebar"><img alt="插件生态：GitHub topic dsh-better-sidebar" src="https://img.shields.io/badge/%E6%8F%92%E4%BB%B6%E7%94%9F%E6%80%81-topic%20dsh--better--sidebar-4d6bfe" /></a><br /><br />
   <a href="https://github.com/Tkingxiao/dsh-any-background"><img src="https://img.shields.io/github/stars/Tkingxiao/dsh-any-background?style=social" alt="GitHub stars"></a>
 </p>
 
 [English](README.md) | 中文
 
-一个 **DeepSeek Harness** 外观插件，支持自定义主题色、图片、视频和生成壁纸，以及逐表面的透明度与模糊度控制。适用于 **DSH `0.2.2-alpha.2` 至 `0.3.0` 正式版**。
+一个 **DeepSeek Harness** 外观插件，支持配对明暗主题、自定义主题色、图片、视频和生成壁纸，以及逐表面的透明度与模糊度控制。适用于 **DSH `0.2.2-alpha.2` 至 `0.3.0` 正式版，另支持 `0.4.0-rc.1`**。
 
 ---
 
@@ -92,7 +92,9 @@
 
 ## 安装
 
-### 方式一：npm 安装（推荐）
+**要保留本分支的配对明暗主题**，请安装从本仓库构建的 `0.6.3` 包，不要改装公开的 `0.5.x` 或上游 GitHub 版本。升级前先导出 v4 备份，沿用原 DSH 主目录；安装后重启宿主并刷新所有已打开的页面。
+
+### 方式一：安装上游公开包（单主题版）
 
 ```sh
 # 已发布到 npm registry
@@ -110,7 +112,7 @@ dsh web
 
 插件会出现在设置面板的 **“主题”** 分类中。
 
-### 方式二：npx（无需全局安装）
+### 方式二：通过 npx 安装上游公开包（无需全局安装）
 
 ```sh
 npx @deepseek-ai/dsh plugin --profile web add dsh-any-background
@@ -122,24 +124,23 @@ npx @deepseek-ai/dsh web
 `lib/` 目录已提交，安装后无需构建。修改 `src/` 后重新构建：
 
 ```sh
-git clone https://github.com/Tkingxiao/dsh-any-background.git
-cd dsh-any-background
-pnpm install
+# 在本分支仓库中执行
+pnpm install --frozen-lockfile
 pnpm run bundle
-pnpm dsh plugin --profile web add "dsh-any-background"
-pnpm dsh web
+npm pack
 ```
 
 ## 兼容性
 
-- **[`dsh web`](https://github.com/deepseek-ai/deepseek-harness) 支持 `0.2.2-alpha.2` 至 `0.3.0` 正式版。** `0.3.0` 的所有预发布版都可加载，后续 alpha、RC 沿用同一适配器。从 `0.3.1` 的首个预发布版起停止放行。
+- **[`dsh web`](https://github.com/deepseek-ai/deepseek-harness) 支持 `0.2.2-alpha.2` 至 `0.3.0` 正式版，另单独放行 `0.4.0-rc.1`。** 不放行 `0.3.1` 版本线或其他 `0.4` 构建。
 - **核对过的构建**（`dsh.compatibility.dshReleases`）：
 
   | 宿主构建 | 事实目录 | 说明 |
   |---|---|---|
   | `0.2.2-alpha.2` ~ `0.2.2-rc.5` | `v0-2-2` | 登记 7 个构建；包含隔离 web 宿主检查 |
   | `0.2.3-alpha.1` ~ `0.2.3-alpha.4` | `v0-2-3` | 登记 4 个构建；alpha.4 有隔离 web 宿主运行记录 |
-  | `0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2` | `v0-3-0` | 固定源码与浏览器回归，RC2 另有隔离 Web 实测 |
+  | `0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` | `v0-3-0` | RC4 保留分区和加载列表；RC2 有隔离 Web 实测 |
+  | `0.4.0-rc.1` | `v0-4-0` | 安装包源码核查与插件管理页分组导航浏览器回归 |
   | 范围内无法识别的版本线 | `unknown` | 仅使用可识别的公开标记 |
 
 - **适配事实与验证边界**：版本检测、模块/slot 契约、HTTP 准入、CSS/布局差异、历史 web 宿主验证及可复用的核对流程见[宿主适配指南](docs/host-adaptation.md)。React 18 与 19 均在 peer 范围内；web smoke 不等于原生桌面验证。
@@ -152,7 +153,7 @@ pnpm dsh web
 - **文件系统**：服务端只在 `<dsh 主目录>/.dsh-any-background-data/` 内读写（配置、壁纸、轮换池、视频、字体），不触碰该目录之外的任何路径；配置写入为原子写（临时文件 + rename）。这些文件落在真实磁盘上，**不受 generation 恢复影响、也不会被其回滚**——删除该目录即彻底重置插件。
 - **网络**：从网址应用壁纸或视频，以及启用了每日刷新的网址壁纸（包括导入配置中的网址）会发起出站下载。请只导入可信配置。无遥测。
 - **Shell / native**：无。不用 `child_process`、不加载 native 模块、不运行动态下载的二进制。
-- **HTTP 面**：媒体读取、轮换池、上传和 RPC 都在宿主 `/dsh-any-background` 下；不新增监听端口。写入需要鉴权。`theme/upload` 先暂存媒体再原子切换配置，导入元数据上限 8 MB，单图与字体 100 MB、单视频 2 GB、每套最多 40 张轮换图。导入导出大文件还受浏览器内存与 JSON 长度限制。
+- **HTTP 面**：媒体读取、轮换池、上传和 RPC 都在宿主 `/dsh-any-background` 下；不新增监听端口。两个目标 RC 上的 RPC 和上传仅接受宿主 owner，媒体 GET/HEAD 保留匿名访问。`theme/upload` 先暂存媒体再原子切换配置，导入元数据上限 8 MB，单图与字体 100 MB、单视频 2 GB、每套最多 40 张轮换图。导入导出大文件还受浏览器内存与 JSON 长度限制。
 - **是否需要重启**：首次安装后需（重新）启动 `dsh web` 加载客户端 bundle；此后设置变更实时生效、自动落盘。更换插件版本需重启以加载新的 `lib/client.js`。
 - **测试与验证**：`pnpm run typecheck`（tsc 全量类型检查）、`pnpm run bundle`（tsdown 产出 `lib/`）、`npm test`（起真实宿主半侧，跑「写盘 → 重读 → 档案」往返与上传围栏断言）。视觉类改动另有两条路径：本地 mock 页量 computed 值，以及在真实 `dsh web` 上逐个滑块实测。
 - **已知限制**：
@@ -162,13 +163,13 @@ pnpm dsh web
 
 ## 更新记录
 
+### 0.6.3
+- 适配 DSH `0.3.0-rc.4` 和 `0.4.0-rc.1`，分别匹配两种插件管理页布局，并为 RPC 与四类上传校验宿主 owner 身份。
+- 保留原设置目录、配对明暗主题、每侧 40 张轮换池、批量编辑、轮播和 v4 导入导出，无需转换配置。
+
 ### 0.6.2
 - 修复旧页面延迟保存时覆盖其他页面的设置、恢复已删除轮换项的问题。保存只提交改动，页面同步不触发「刷新时轮换」。
 - 串行处理媒体更新，选图和删除前校验文件身份。更新后请先重启宿主，再刷新所有已打开的页面；旧版页面无法再用整份快照覆盖新配置。
-
-### 0.6.1
-- 轮换池扩至亮暗各 40 张，新增从上次轮换开始计时的「每 30 分钟」档，也可批量设置。
-- 手动选图、自动轮换及导入导出保留壁纸自带的主题色。使用超过 30 张的轮换池前，请先升级并重启宿主。
 
 ## 许可
 

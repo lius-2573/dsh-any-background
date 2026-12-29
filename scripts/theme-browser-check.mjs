@@ -206,7 +206,34 @@ async function checkLiveTabs(a, b, launch, onDisk, png) {
   await b.close()
 }
 
-export async function checkThemeUi({ origin, onDisk }) {
+async function checkManagerSurface(page, host) {
+  // Put the two generations side by side: exactly one set of native groups
+  // should receive a frost plate after the read verdict replaces `unknown`.
+  const actual = await page.evaluate(() => {
+    const panel = document.createElement('section')
+    panel.dataset.pluginPanel = ''
+    panel.style.cssText = 'width:240px;--dsh-any-blur-settings:blur(13px)'
+    panel.innerHTML = '<section data-plugin-scope="global"><ul></ul></section>' +
+      '<section data-plugin-loading><ul></ul></section>' +
+      '<div data-plugin-scroll-list><section data-mine-group="installed" style="width:100%"></section></div>'
+    document.body.append(panel)
+    const result = [...panel.querySelectorAll('ul, [data-mine-group]')].map(group => {
+      const root = getComputedStyle(group)
+      const before = getComputedStyle(group, '::before')
+      const paint = [root.isolation, root.backdropFilter, before.backdropFilter, before.pointerEvents]
+      group.innerHTML = '<div role="dialog"></div>'
+      return [...paint, getComputedStyle(group).isolation, group.offsetWidth <= panel.clientWidth]
+    })
+    panel.remove()
+    return result
+  })
+  const frosted = ['isolate', 'none', 'blur(13px)', 'none', 'auto', true]
+  const untouched = ['auto', 'none', 'none', 'auto', 'auto', true]
+  assert.deepEqual(actual, host.channel === '0.4.0' ? [untouched, untouched, frosted] : [frosted, frosted, untouched],
+    `${host.version}: plugin manager underlay must match the host and release dialogs`)
+}
+
+export async function checkThemeUi({ origin, onDisk, host }) {
   const { chromium } = require(require.resolve('playwright-core', { paths: [process.env.DAB_PLAYWRIGHT || process.cwd()] }))
   const react = await reactBundle()
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DAB_CHROMIUM })
@@ -240,6 +267,7 @@ export async function checkThemeUi({ origin, onDisk }) {
       await ready()
     }
     await launch('zh')
+    await checkManagerSurface(page, host)
     const [a, b, c] = await page.evaluate(() => [['#e6efff', '#d0ebee'], ['#17213f', '#5e558c'], ['#f7cbac', '#8993c7']].map(colors => {
       const canvas = document.createElement('canvas'); canvas.width = 144; canvas.height = 96
       const ctx = canvas.getContext('2d')

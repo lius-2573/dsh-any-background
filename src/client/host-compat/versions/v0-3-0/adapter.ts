@@ -3,6 +3,8 @@
  * alpha.1 741a7ae1a55f760398cf93ae3fd9dbd97cb07e90
  * rc.1    bb6cdc38265d7e445b9ae6e18ff025cc918a9b87
  * rc.2    3c8592f5417a5cb74e52832ac656260f3a3b58ee
+ * rc.4    installed @deepseek-ai/dsh-client-ui-plugin-manager 0.3.0-rc.4
+ *         still uses direct ul children for both the scope and loading lists.
  * The rc.2 plugin-manager control slot does not replace settings.section.
  *
  * Paths below are relative to packages/client/ in the host checkout:
@@ -42,7 +44,7 @@ import type { HostAdapter, HostInfo } from '../types'
 
 export function createAdapter(host: HostInfo): HostAdapter {
   return {
-    id: '0.3.0-alpha.1...rc.2',
+    id: '0.3.0-alpha.1...rc.4',
     channel: '0.3.0',
     host,
     panelFragments: () => ({ promotion: '', blur: panelBlurRule(DOCKKIT_SLIDERS) }),

@@ -21,9 +21,13 @@ for (const [version, channel, match] of [
   ['0.2.4-alpha.1', 'unknown', 'nearest'],
   ['0.3.0-alpha.99', '0.3.0', 'line'],
   ['0.3.0-rc.3', '0.3.0', 'line'],
+  ['0.3.0-rc.4', '0.3.0', 'exact'],
   ['0.3.0-rc.4+local.1', '0.3.0', 'line'],
   ['0.3.0', '0.3.0', 'line'],
-  ['0.4.0-alpha.1', 'unknown', 'nearest'],
+  ['0.3.1', 'unknown', 'nearest'],
+  ['0.4.0-rc.1', '0.4.0', 'exact'],
+  ['0.4.0-rc.1+local.1', '0.4.0', 'line'],
+  ['0.4.1', 'unknown', 'nearest'],
   ['1.0.0', 'unknown', 'nearest'],
   [null, 'unknown', 'unresolved'],
   ['', 'unknown', 'unresolved'],
@@ -40,7 +44,8 @@ for (const includePrerelease of [false, true]) {
   for (const version of [...registered, '0.2.2', '0.2.3', '0.3.0-alpha.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0']) {
     assert.ok(admits(version), `must admit ${version} (includePrerelease=${includePrerelease})`)
   }
-  for (const version of ['0.2.1', '0.2.2-alpha.1', '0.3.1-0', '0.3.1-alpha.1', '0.3.1-rc.1', '0.3.1', '0.4.0']) {
+  for (const version of ['0.2.1', '0.2.2-alpha.1', '0.3.1-0', '0.3.1-alpha.1', '0.3.1-rc.1', '0.3.1',
+    '0.4.0-alpha.1', '0.4.0-rc.2', '0.4.0', '0.4.1-0', '0.4.1', '0.5.0']) {
     assert.ok(!admits(version), `must reject ${version} (includePrerelease=${includePrerelease})`)
   }
 }

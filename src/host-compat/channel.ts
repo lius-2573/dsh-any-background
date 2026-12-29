@@ -1,5 +1,5 @@
 /** Shared node/client release routing. Facts are earned by the version adapters. */
-export type HostChannel = '0.2.2' | '0.2.3' | '0.3.0' | 'unknown'
+export type HostChannel = '0.2.2' | '0.2.3' | '0.3.0' | '0.4.0' | 'unknown'
 export type KnownChannel = Exclude<HostChannel, 'unknown'>
 
 export interface SupportedRelease {
@@ -24,6 +24,8 @@ export const SUPPORTED_RELEASES: readonly SupportedRelease[] = [
   { channel: '0.3.0', release: '0.3.0-alpha.1' },
   { channel: '0.3.0', release: '0.3.0-rc.1' },
   { channel: '0.3.0', release: '0.3.0-rc.2' },
+  { channel: '0.3.0', release: '0.3.0-rc.4' },
+  { channel: '0.4.0', release: '0.4.0-rc.1' },
 ]
 
 /** exact: checked build; line: unchecked build on a checked patch line;
